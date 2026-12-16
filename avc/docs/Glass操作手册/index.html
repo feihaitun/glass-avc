@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glass 手机操作手册</title>
+<meta name="description" content="用手机连上 Mac，给 Codex 写 prompt、贴图，看懂 Glass 的网络提示，处理发送超时、画面模糊和卡顿。">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#000);--ink:light-dark(#0b0b0b,#f1f1f1);--mute:light-dark(#545454,#a9a9a9);--line:light-dark(#e3e3e3,#262626);--mint:#b8f5d0;--field:light-dark(#b8f5d0,#000);--fink:light-dark(#000,#b8f5d0);--acc:light-dark(#000,#b8f5d0);--chip:light-dark(#f2f2f2,#161616)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.62 Inter,"PingFang SC","Hiragino Sans GB","Noto Sans SC",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk","PingFang SC","Hiragino Sans GB","Noto Sans SC",system-ui,sans-serif;font-weight:700;line-height:1.1;margin:0}
+h1{font-size:clamp(36px,4.7vw,52px)}
+h2{font-size:clamp(25px,3.4vw,34px);margin-bottom:14px;max-width:22em;text-wrap:balance;line-height:1.23}
+h3{font-size:18px;margin:22px 0 6px}
+p{margin:0 0 12px;max-width:38em}
+code{font:14.5px/1.4 ui-monospace,Menlo,monospace;background:var(--chip);padding:1px 5px;border-radius:5px;overflow-wrap:anywhere}
+kbd{font:600 14.5px/1 Inter,system-ui,sans-serif;display:inline-block;padding:4px 7px;border-radius:7px;background:var(--chip);border:1px solid var(--line);white-space:nowrap}
+b{font-weight:600}
+a{color:inherit;text-underline-offset:.2em}
+.band{padding-block:clamp(28px,4vw,60px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+header.band{background:var(--field);color:var(--fink);border-bottom:1px solid light-dark(transparent,#b8f5d0)}
+.hero{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr);gap:clamp(22px,4vw,64px);align-items:center}
+.lead{font-size:clamp(17px,2vw,20px);line-height:1.55;margin:16px 0 22px;max-width:30em}
+.steps{list-style:none;margin:0;padding:0;display:grid;gap:10px;counter-reset:s}
+.steps li{counter-increment:s;display:grid;grid-template-columns:34px minmax(0,1fr);gap:12px;align-items:center;font-size:17px}
+.steps li::before{content:counter(s);width:34px;height:34px;border-radius:50%;display:grid;place-items:center;font:700 16px/1 "Space Grotesk",system-ui,sans-serif;background:var(--fink);color:var(--field)}
+.note{font-size:14px;color:var(--mute);margin-top:10px}
+header .note{color:light-dark(#2b4a38,#8fcfaa)}
+nav.scroll{display:flex;gap:8px;overflow-x:auto;padding:12px max(5vw,16px);border-bottom:1px solid var(--line);background:var(--bg);scrollbar-width:none}
+nav.scroll a{flex:none;color:var(--ink);text-decoration:none;padding:8px 14px;border-radius:999px;background:var(--chip);font-size:15px;min-height:40px;display:flex;align-items:center}
+nav.scroll a:focus-visible,a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+nav.scroll a:hover,nav.scroll a:focus-visible{background:var(--mint);color:#000}
+@media(min-width:1200px){nav.scroll{position:sticky;top:0;z-index:5;justify-content:safe center}}
+@media(max-width:1199px){
+  html{scroll-padding-top:0}
+  nav.scroll{flex-wrap:wrap;gap:6px;padding-block:16px}
+  nav.scroll a{padding:8px 12px}
+  .back{display:block;width:fit-content;margin:14px max(5vw,16px) -12px auto;padding:10px 0;color:var(--mute);font-size:14px}
+}
+@media(min-width:1200px){.back{display:none}}
+section.band{border-bottom:1px solid var(--line)}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(22px,4vw,64px);align-items:start}
+.two.wide{grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr)}
+@media(max-width:760px){
+  h1{font-size:clamp(26px,8.7vw,36px)}
+  .hero,.two,.two.wide{grid-template-columns:minmax(0,1fr)}
+  .steps li{font-size:16px;line-height:1.5;gap:10px}
+  #compose .shots{display:contents}
+  #compose .shots figure:first-child{order:-1}
+}
+@media(min-width:761px){
+  #cellular .two{row-gap:0}
+  #cellular .two>figure{grid-area:1/2/3/3}
+  #cellular .two>figure,.hero>figure,#typing .two>figure{width:100%;max-width:360px;justify-self:center}
+  #compose .shots{justify-self:center;width:100%;max-width:400px}
+}
+.shots{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start}
+figure{margin:0}
+.shot{position:relative;max-width:360px;width:100%;border-radius:18px;overflow:hidden;background:#000;border:1px solid light-dark(#000,#333)}
+.shot.strip{max-width:560px;border-radius:14px}
+.shot.land{max-width:620px}
+.shot img{display:block;width:100%;height:auto}
+figcaption{font-size:14px;color:var(--mute);margin-top:8px;max-width:360px}
+.pin{position:absolute;transform:translate(-50%,-50%);background:var(--mint);color:#000;font:600 13.5px/1.25 Inter,"PingFang SC","Noto Sans SC",system-ui,sans-serif;padding:5px 10px;border-radius:999px;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,.45)}
+.pin.r{transform:translate(-100%,-50%)}
+.pin.l{transform:translate(0,-50%)}
+.pin::after{content:"";position:absolute;left:50%;top:100%;transform:translateX(-50%);border:6px solid transparent;border-top-color:var(--mint)}
+.pin.r::after{left:auto;right:14px;transform:none}
+.pin.l::after{left:14px;transform:none}
+.pin.none::after{display:none}
+.box{position:absolute;border:3px solid var(--mint);border-radius:14px;box-shadow:0 0 0 2000px rgba(0,0,0,.35)}
+#tbshot{padding-block:6px}
+.badge{position:absolute;transform:translate(-50%,-50%);width:20px;height:20px;border-radius:50%;background:var(--mint);color:#000;font:700 12.5px/20px Inter,system-ui,sans-serif;text-align:center}
+@media(max-width:440px){.badge{width:18px;height:18px;font-size:11px;line-height:18px}}
+.under{position:relative;height:30px;max-width:560px}
+.under span{position:absolute;top:4px;transform:translateX(-50%);font-size:13.5px;color:var(--mute);white-space:nowrap}
+.rows{display:grid;gap:0;margin:6px 0 0;padding:0;list-style:none}
+.rows li{display:grid;grid-template-columns:minmax(7.5em,.42fr) minmax(0,1fr);gap:14px;padding:11px 0;border-top:1px solid var(--line)}
+.rows li>:first-child{font-weight:600}
+@media(max-width:480px){.rows li{grid-template-columns:minmax(0,1fr);gap:2px}}
+.pick{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:14px 0 18px}
+@media(max-width:700px){.pick{grid-template-columns:minmax(0,1fr)}}
+.pick div{background:var(--chip);border-radius:16px;padding:14px 16px}
+.pick .k{font:700 19px/1.2 "Space Grotesk","PingFang SC",system-ui,sans-serif;margin:4px 0 6px}
+.pick .w{font-size:14px;color:var(--mute)}
+.tb{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 28px;list-style:none;padding:0;margin:14px 0 0}
+@media(max-width:700px){.tb{grid-template-columns:minmax(0,1fr)}}
+.tb li{display:grid;grid-template-columns:28px minmax(0,1fr);gap:10px;padding:8px 0;border-top:1px solid var(--line);align-items:start}
+.tb li i{font:700 13px/24px Inter,system-ui,sans-serif;font-style:normal;width:24px;height:24px;border-radius:50%;text-align:center;background:var(--chip)}
+.tb li.hot i{background:var(--mint);color:#000}
+.tb li b:first-child{margin-right:.55em}
+.flow{list-style:none;padding:0;margin:8px 0 0;display:grid;gap:0}
+.flow li{display:grid;grid-template-columns:34px minmax(0,1fr);gap:12px;padding:12px 0;border-top:1px solid var(--line)}
+.flow li span{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font:700 15px/1 "Space Grotesk",system-ui,sans-serif;background:var(--acc);color:var(--bg)}
+.warn{border-left:4px solid var(--acc);padding:4px 0 4px 14px;margin:16px 0}
+.chips{display:flex;gap:8px 18px;flex-wrap:wrap;font-size:15px;margin-top:16px}
+.chips a,.steps b{white-space:nowrap}
+@media(max-width:380px){.chips{gap:6px 12px;font-size:14px}}
+.status{margin-top:18px}
+.status figcaption,.shots figcaption{max-width:38em}
+.shots figure{width:100%}
+.shots .shot.strip{max-width:360px}
+.rows span,.pick div,.tb span{overflow-wrap:anywhere}
+footer.band{color:var(--mute);font-size:14px}
+</style>
+</head>
+<body>
+
+<header class="band" id="top">
+  <div class="wrap hero">
+    <div>
+      <h1>Glass 手机操作手册</h1>
+      <p class="lead">用手机给 Codex 发一段 prompt</p>
+      <ol class="steps">
+        <li><span>连上 Tailscale，打开 <b>Glass</b>。</span></li>
+        <li><span>点远程画面里的 <b>Codex 输入框</b>，确认光标在里面。</span></li>
+        <li><span>点 <kbd>⌘</kbd> › <b>Write, then send</b>，打字或用 Gboard 听写。</span></li>
+        <li><span>只粘贴就点 <b>Send</b>。想贴完再按回车就点 <b>Send ⏎</b>。</span></li>
+      </ol>
+      <div class="chips"><a href="#retry">点了发送没反应</a><a href="#cellular">画面突然变糊</a><a href="#trouble">连不上 Mac</a></div>
+    </div>
+    <figure>
+      <div class="shot">
+        <img src="img/compose.webp" width="726" height="640" alt="Write, then send 的输入框，里面有两行中文 prompt，下面是 Hide、Send 和 Send ⏎ 三个按钮">
+        <span class="pin l" style="left:5%;top:66%">收起，草稿留着</span>
+        <span class="pin" style="left:62%;top:52%">只贴进去</span>
+        <span class="pin r" style="left:97%;top:72%">贴完再按 Return</span>
+      </div>
+    </figure>
+  </div>
+</header>
+
+<nav class="scroll" aria-label="章节" id="contents">
+  <a href="#compose">✎ 写好再发</a><a href="#paste">贴到 Mac</a><a href="#cellular">用流量</a><a href="#toolbar">工具栏</a><a href="#gestures">手势</a><a href="#typing">打字</a><a href="#shortcuts">快捷键</a><a href="#displays">画面</a><a href="#files">文件和声音</a><a href="#trouble">卡住了</a>
+</nav>
+
+<main>
+<section class="band" id="compose">
+  <div class="wrap">
+    <h2>⌘ 菜单第一项就能写草稿</h2>
+    <div class="two">
+      <div>
+        <p>打开 <b>Write, then send</b>，在手机上打字、改字或听写。点发送之前，Glass 不会把这段话传到 Mac。网络慢时，你也能先写完。</p>
+        <ul class="rows">
+          <li><span>Send</span><span>把整段文字贴进 Mac 当前的输入框，留给你检查。往终端贴命令时建议选这个。</span></li>
+          <li><span>Send ⏎</span><span>等 Mac 确认剪贴板收到了这段文字，再按一次 Return。用外接键盘也可以按 <kbd>⌘ Enter</kbd> 或 <kbd>Ctrl Enter</kbd>。</span></li>
+          <li><span>Hide</span><span>收起输入框。再点 ✎ 就能接着写。如果看到 <b>Draft not saved. Keep this page open.</b>，先复制一份，别刷新或关掉页面。</span></li>
+          <li><span>键盘已经打开</span><span>直接点<a href="#typing">键盘上方的 ✎</a>。经常用的话，可以把它放到屏幕底部的 <a href="#shortcuts">Shortcut bar</a>。</span></li>
+        </ul>
+      </div>
+      <div class="shots">
+        <figure>
+          <div class="shot">
+            <img src="img/cmd-menu.webp" width="726" height="518" alt="Mac shortcuts 顶部依次是 Write, then send、Paste from this device 和 Picture into a terminal">
+            <span class="box" style="left:3.5%;top:23%;width:93%;height:75%"></span>
+          </div>
+          <figcaption>点 <a href="#toolbar">工具栏 5 号按钮 ⌘</a>。第一项写草稿，下面两项<a href="#paste">贴文字或图片</a>，都不用往下翻。</figcaption>
+        </figure>
+        <figure>
+          <div class="shot strip"><img src="img/sent-toast.webp" width="690" height="125" alt="提示条：Sent, and pressed Return"></div>
+          <figcaption>看到这条提示，说明 Glass 已按下 Return。要确认 Codex 有没有开始处理，看远程窗口里的回复。</figcaption>
+        </figure>
+      </div>
+    </div>
+    <h3 id="retry">点了发送没反应，先看 Mac 输入框</h3>
+    <p class="warn">看到 <b>Sending…</b> 或 <b>Still waiting for the previous paste</b>，先留在 Glass，别连点。等了 15 秒看到 <b>No word from the Mac yet</b>，说明 Glass 没有自动按 Return。点 ✎ 可以找回草稿。</p>
+    <ul class="rows">
+      <li><span>文字已经到了</span><span>核对内容，确认还没发出去，再手动按 Return。接下来两分钟内即使看到 <b>Your text reached the Mac after all</b>，Glass 也不会补按回车。</span></li>
+      <li><span>文字还没到</span><span>确认光标还在原来的输入框。重发相同内容时，如果弹出 <b>Paste again without pressing Return?</b>，确认后只会粘贴。检查有没有重复，再自己按 Return。</span></li>
+      <li><span>中途切走了</span><span>断线、切换 Mac 或手机退到后台，Glass 会取消还没按下的 Return 或 ⌃V。回来先检查文字或附件。</span></li>
+    </ul>
+  </div>
+</section>
+
+<section class="band" id="paste">
+  <div class="wrap">
+    <h2>把相册里的图直接贴到 Mac</h2>
+    <div class="two">
+      <figure><a href="img/share-paste.png"><div class="shot"><img src="img/share-paste.png" width="848" height="1488" alt="一加相册的分享、更多、Glass 和蓝色 Paste 按钮"></div></a></figure>
+      <div>
+        <ul class="rows">
+          <li><span>选一张图</span><span>在相册或截图预览里点 <b>分享 › Glass</b>。找不到 Glass 时，把最下排 App 向左滑，点 <b>更多 › 全部应用 › Glass</b>。</span></li>
+          <li><span>等按钮变蓝</span><span><b>Copying picture…</b> 变成 <b>On Mac clipboard</b>，说明图片已替换 Mac 剪贴板里的内容，不用打开 Downloads。</span></li>
+          <li><span>贴进 Codex</span><span>点一下 Mac 上的输入框，再点蓝色 <b>Paste</b>。也可以点 Shortcut bar 的 <kbd>⌘V</kbd>。看到附件后自己点发送。</span></li>
+          <li><span>按钮消失了</span><span>60 秒后、点 ×、切到后台或检测到剪贴板变化时会收起。收起不会清空剪贴板。需要时可重新分享。</span></li>
+        </ul>
+      </div>
+    </div>
+    <h3>手机上已经复制了文字或图片</h3>
+    <p>在远程画面点好要贴的位置，再点 <kbd>⌘</kbd>。如果相册里只有「复制到图集」，用上面的分享按钮就行。</p>
+    <div class="pick">
+      <div><div class="w">贴进 Mac 上一般的输入框</div><div class="k">Paste from this device</div><div>字和图片都行，等于在 Mac 上按 <kbd>⌘V</kbd>。</div></div>
+      <div><div class="w">图片给 iTerm 里的 Codex 或 Claude Code</div><div class="k">Picture into a terminal</div><div>等 Mac 确认收到这张图，Glass 再按 <kbd>⌃V</kbd>。</div></div>
+      <div><div class="w">单图超过 8 MiB，或想保存原文件</div><div class="k">↑ Send files</div><div>手动选文件，保存到 Mac 的 <code>~/Downloads</code>。</div></div>
+    </div>
+    <div class="two wide">
+      <div>
+        <ul class="rows">
+          <li><span>等着读剪贴板</span><span>看到 <b>Waiting to read the clipboard</b>，看看 Chrome 有没有弹出权限请求。确认是你刚点的粘贴操作，再点 <b>Allow</b>。</span></li>
+          <li><span>正在传图</span><span>看到 <b>Sending the picture…</b>，让 Glass 留在前台，先别发下一段文字。</span></li>
+          <li><span>等了 30 秒</span><span>如果还没收到这张图的确认，Glass 不会按 ⌃V。先看终端里有没有附件。没有的话，可以重新分享，或者用 <b>↑ Send files</b> 传文件。</span></li>
+        </ul>
+      </div>
+      <figure>
+        <div class="shot strip"><img src="img/picture-toast.webp" width="690" height="125" alt="提示条：Picture pasted with ^V"></div>
+        <figcaption>这条提示表示 Glass 已按下 ⌃V。看到终端里出现了图片附件，再发 prompt。</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="cellular">
+  <div class="wrap two">
+    <div>
+      <h2>画面变糊，先看这两个开关</h2>
+      <p>点<a href="#toolbar">工具栏 2 号按钮</a> <b>Displays</b>。选一个屏幕，分辨率选 <b>Auto</b>。用流量时尽量别选 <b>All displays</b>，两个屏幕一起传更容易卡。</p>
+      <ul class="rows">
+        <li><span>Low data</span><span>识别到手机流量时自动打开，显示 <b>On · phone network</b>。切回 Wi-Fi 会恢复之前的设置。Wi-Fi 也很慢，或者没识别出流量时，可以手动打开。</span></li>
+        <li><span>Adapt to congestion</span><span>默认开着。网络堵时，Glass 会暂时调低清晰度，下面显示 <b>Reduced now</b>。网络稳定约 20 秒后，画面会恢复到平时的 Low data 清晰度。</span></li>
+        <li><span>读代码看不清</span><span>先放大画面。如果希望小字一直保持原来的清晰度，只关 <b>Adapt to congestion</b>，保留 <b>Low data</b>。网差时操作可能慢一点。</span></li>
+        <li><span>找不到第二项</span><span>先打开 Low data，再点一次 Displays。只有像素密度较高的屏幕才会显示这个选项。</span></li>
+      </ul>
+    </div>
+    <figure>
+      <div class="shot">
+        <img src="img/displays.webp" width="726" height="1394" alt="Displays 里选了单屏和 Auto。Low data 显示 On · phone network，Adapt to congestion 显示 Reduced now。">
+        <span class="box" style="left:3.5%;top:69.2%;width:93%;height:19%"></span>
+        <span class="pin" style="left:50%;top:65.5%">这两项可以分开调</span>
+      </div>
+      <figcaption>图里两个开关都开着。屏幕名称和数量取决于你连的 Mac。</figcaption>
+    </figure>
+    <div>
+      <h3 id="stats">怎么确认是网络慢</h3>
+      <p>点第二排铃铛右边的 <b>••• More</b>（17），打开第一项 <b>Stats</b>。竖屏时，工具栏下方会出现小黑框。开麦后，<b>Mic · Opus</b> 表示手机正在压缩声音传给 Mac。关掉 Stats 只隐藏小黑框，不影响说话。</p>
+      <div class="shot"><img src="img/mic-opus.webp" width="726" height="478" alt="第一排蓝色麦克风旁有三个音量条，统计框最后一行显示 Mic · Opus"></div>
+      <figure class="status">
+        <div class="shot"><img src="img/stats.webp" width="574" height="122" alt="模拟网络拥堵时 Stats 的最后三行，最下方显示 Low data · reduced · link delay +2.3 s"></div>
+        <figcaption>图中模拟了网络拥堵。<b>Low data · reduced</b> 表示正在降低清晰度。<b>link delay +2.3 s</b> 表示这次往返比本次连接最快时多等了 2.3 秒。</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="toolbar">
+  <div class="wrap">
+    <h2>工具栏的 19 个按钮</h2>
+    <figure>
+      <div class="shot strip" id="tbshot">
+        <img src="img/toolbar.webp" width="726" height="200" alt="竖屏时屏幕顶部的两排工具栏按钮">
+      </div>
+      <figcaption>图中键盘是白色，点 Mac 输入框不会弹出手机键盘。麦克风是蓝色，手机已连上语音通道。下面标绿的是常用功能。</figcaption>
+    </figure>
+    <ol class="tb">
+      <li><i>1</i><span><b>Machines</b>切换连哪台电脑，以后接上 Mac mini 用</span></li>
+      <li class="hot"><i>2</i><span><b>Displays</b>选屏幕、调清晰度和<a href="#cellular">省流设置</a></span></li>
+      <li class="hot"><i>3</i><span><b>Keyboard mode</b><a href="#typing">点一下开键盘，再点关</a></span></li>
+      <li><i>4</i><span><b>Trackpad mode</b>切换<a href="#gestures">触控板和直接点按</a></span></li>
+      <li class="hot"><i>5</i><span><b>⌘ Mac shortcuts</b><a href="#compose">写草稿</a>、<a href="#paste">贴字和图片</a>、切 App</span></li>
+      <li><i>6</i><span><b>Audio</b>蓝色时能听 Mac 的声音</span></li>
+      <li class="hot"><i>7</i><span><b>Microphone</b><a href="#files">蓝色时可以说话</a></span></li>
+      <li class="hot"><i>8</i><span><b>Send files</b>手机文件传到 Mac 的 <code>~/Downloads</code></span></li>
+      <li><i>9</i><span><b>Get files</b>从 Mac 拿文件到手机</span></li>
+      <li><i>10</i><span><b>Files</b>浏览 Mac 上的文件</span></li>
+      <li><i>11</i><span><b>Chat</b>跟同时连着这台电脑的人聊天</span></li>
+      <li><i>12</i><span><b>Draw</b>在画面上画标注</span></li>
+      <li><i>13</i><span><b>Record</b>在 Mac 上录屏，录的时候是红的</span></li>
+      <li><i>14</i><span><b>&gt;_ Terminal</b>打开 Glass 自带的终端</span></li>
+      <li><i>15</i><span><b>Claude</b>打开 Claude Code 会话面板，出现黄点表示有会话在等你回答</span></li>
+      <li><i>16</i><span><b>Notifications</b>通知设置</span></li>
+      <li class="hot"><i>17</i><span><b>••• More</b>开 <a href="#stats">Stats</a> 看延迟，设置<a href="#files">自动开麦和音量条</a></span></li>
+      <li><i>18</i><span><b>Fullscreen</b>全屏。从主屏幕的 Glass 图标打开本来就是全屏</span></li>
+      <li class="hot"><i>19</i><span><b>Hide toolbar</b>收起工具栏，看更多画面。要拿回来，点屏幕顶上露出的 <kbd>⌄</kbd>（Show toolbar）</span></li>
+    </ol>
+    <div class="two" style="margin-top:28px">
+      <figure>
+        <div class="shot land"><img src="img/landscape.webp" width="1584" height="726" alt="横屏时工具栏竖着排在屏幕右边的黑边里"></div>
+        <figcaption>横屏时同样的按钮竖着放在右边的黑边里，左列是 1 到 10，右列是 11 到 19。</figcaption>
+      </figure>
+      <div>
+        <h3>竖屏底下那排小画面</h3>
+        <p>竖屏底部的 Left display、Right display 是两个屏幕的缩略图，点一下就切到那个屏幕，点旁边的 <kbd>⌄</kbd> 收起来。收起后要找回来，点底部那个三格小按钮（Show display previews）。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="gestures">
+  <div class="wrap two">
+    <div>
+      <h2>只想移动鼠标，怎么一滑就选中文字？</h2>
+      <p>打开 <b>Trackpad mode</b>。竖屏时它在<a href="#toolbar">工具栏第一排第 4 个</a>，紧挨着 <kbd>⌘</kbd> 左边。图标亮蓝色时，手机就像笔记本的触控板。Glass 会记住这个选择。</p>
+      <ul class="rows">
+        <li><span>只移动箭头</span><span>单指落下就滑，抬手后箭头留在原处。手指换个位置可以接着滑。</span></li>
+        <li><span>单击或右键</span><span>在画面任意位置轻点一下，点击的是箭头所在的位置。两指同时轻点是右键。</span></li>
+        <li><span>选字或拖窗口</span><span>先把箭头移到起点，抬手。再按住约半秒，等箭头稍微缩小后拖动。抬手就松开左键。</span></li>
+        <li><span>上下滚动</span><span>拖动窗口右侧的滚动条。这个版本关掉了两指上下滚动。</span></li>
+        <li><span>两指捏</span><span>放大看细节，捏回原大小就复原</span></li>
+      </ul>
+    </div>
+    <div>
+      <h3>刚点完就滑，也会拖选</h3>
+      <p>触控板模式下，轻点后不到 0.3 秒又在附近滑动，Glass 会把这两下当成双击拖动。想接着移动箭头，稍停一下，或者换个位置起手。</p>
+      <h3>想用手指直接点按钮</h3>
+      <p>关掉 <b>Trackpad mode</b> 就能点哪里按哪里。这时单指滑动相当于按住左键拖，经过文字就可能选中。按住不动约半秒是右键。</p>
+      <h3>别误点</h3>
+      <p>锁屏选 <kbd>⌃⌘Q</kbd>（Lock screen）。<kbd>⌘Q</kbd>（Quit app）会退出当前 App。</p>
+      <h3>屏幕老自己转</h3>
+      <p>在手机上关掉自动旋转，想横屏时再打开。</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="typing">
+  <div class="wrap">
+    <h2>打字用 Gboard，键盘上方那排补上 Esc、Tab 和方向键</h2>
+    <div class="two wide">
+      <div>
+        <p>第一排第 3 个按钮是 <b>Keyboard mode</b>。默认白色，点一次变蓝并打开 Gboard。蓝色时，点 Mac 输入框也能唤起手机键盘。打字或从 Gboard 剪贴板选一条，内容都会进入 Mac 当前的输入框。</p>
+        <figure>
+          <div class="shot strip"><img src="img/keybar.webp" width="726" height="132" alt="键盘上方那排键：Esc、Tab、四个方向键、✎ 和收起键盘"></div>
+          <div class="under" aria-hidden="true">
+            <span style="left:7.7%">Esc</span><span style="left:20.4%">Tab</span><span style="left:52%">← ↑ ↓ →</span><span style="left:83.8%">✎</span><span style="left:93%">收起</span>
+          </div>
+        </figure>
+        <ul class="rows">
+          <li><span>Esc</span><span>Codex、Claude Code 里打断当前回答</span></li>
+          <li><span>方向键</span><span>↑ 翻出上一条命令或上一条 prompt</span></li>
+          <li><span>✎</span><span>打开 Write, then send 的框</span></li>
+        </ul>
+        <h3>键盘挡住发送按钮</h3>
+        <p>把 Gboard 拖到屏幕底部，✎ 输入框会让开。想继续用浮动键盘，可以拖到旁边。浮动开关在 Gboard 工具栏的 <kbd>⋯</kbd> › <b>Floating</b>。</p>
+        <h3>只收起来，还是彻底关掉？</h3>
+        <p>点键盘上方的向下箭头，只收起这一次，图标仍是蓝色。再点工具栏的蓝色键盘，图标变白，之后点 Mac 输入框也不会弹出。Glass 会记住选择。关掉后仍能在 ✎ 里用手机键盘写草稿。</p>
+      </div>
+      <figure>
+        <div class="shot">
+          <img src="img/more.webp" width="726" height="1126" alt="键盘和麦克风都亮蓝色，More 菜单里开启了自动开麦、音量条和语音压缩">
+        </div>
+        <figcaption>图中键盘和麦克风都开着。点第一排蓝色键盘就能关。麦克风旁的三条竖线可以在 <b>••• More</b> 里开关。</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="shortcuts">
+  <div class="wrap">
+    <h2>切 App、开 Spotlight 这些组合键都在 ⌘ 里</h2>
+    <div class="two">
+      <div>
+        <ul class="rows">
+          <li><span><kbd>⌘⇥</kbd> App switcher</span><span>回到上一个 App</span></li>
+          <li><span><kbd>⌘Space</kbd> Spotlight</span><span>输名字打开别的 App</span></li>
+          <li><span><kbd>⌃↑</kbd> Mission Control</span><span>看所有窗口</span></li>
+          <li><span><kbd>⌘H</kbd> Hide app</span><span>藏起当前 App</span></li>
+          <li><span><kbd>⌘W</kbd> Close window</span><span>关当前窗口</span></li>
+          <li><span><kbd>⌘Q</kbd> Quit app</span><span>退出当前 App</span></li>
+          <li><span><kbd>⌘⇧4</kbd> Screenshot area</span><span>在 Mac 上框选截图</span></li>
+          <li><span><kbd>⌘⌥⎋</kbd> Force quit…</span><span>强制退出卡死的 App</span></li>
+          <li><span><kbd>⌃⌘Q</kbd> Lock screen</span><span>锁 Mac 屏幕</span></li>
+          <li><span>Add shortcut…</span><span>加你自己的组合键</span></li>
+        </ul>
+      </div>
+      <div>
+        <h3>常用的放到屏幕底部</h3>
+        <p>⌘ 菜单里打开 <b>Shortcut bar</b>，这些键就排在屏幕底部，一点就按，左右滑看更多。前三个就是 ✎、⌘V（Paste from this device）和 ⌃V（Picture into a terminal）。</p>
+        <figure>
+          <div class="shot strip"><img src="img/shortcut-bar.webp" width="726" height="129" alt="屏幕底部的 Shortcut bar：✎、⌘V、⌃V、⌘⇥、⌘Space、⌃↑、⌘H"></div>
+          <figcaption>打开 Shortcut bar 后的屏幕底部。</figcaption>
+        </figure>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="displays">
+  <div class="wrap">
+    <h2>字太小、画面卡，都在 Displays 里调</h2>
+    <ul class="rows">
+      <li><span>字太小</span><span>两指张开放大。想让桌面铺满手机，在 Displays 里找到 <b>Fit this Android</b>，选下面的尺寸。连接期间，Mac 的显示比例会跟着变。</span></li>
+      <li><span>画面卡、发热</span><span>只选一个屏幕（Left display 或 Right display），分辨率选 <b>Auto</b>（Sized to this screen）。</span></li>
+      <li><span>想看清小字</span><span>Wi-Fi 稳定时可以开 <b>Sharp text</b>。它会关掉 Low data，消耗更多流量。用流量时先试试<a href="#cellular">只关 Adapt to congestion</a>。</span></li>
+      <li><span>只用某个 App</span><span>Displays 再往下是 <b>Apps</b>，选一个，比如 Chrome，画面里只传它的窗口，省流也更清楚。</span></li>
+      <li><span>屏幕亮着别灭</span><span>••• 里打开 <b>Keep screen awake</b>，连着的时候手机不锁屏。</span></li>
+    </ul>
+  </div>
+</section>
+
+<section class="band" id="files">
+  <div class="wrap two">
+    <div>
+      <h2>文件、声音和麦克风</h2>
+      <ul class="rows">
+        <li><span>传文件到 Mac</span><span>工具栏 8 会把原文件存进 <code>~/Downloads</code>。分享多图和普通文件也会存到这里。<a href="#paste">单图分享</a>直接进剪贴板。</span></li>
+        <li><span>从 Mac 拿文件</span><span>点 <b>Get files</b>（9）。想先浏览文件就点 <b>Files</b>（10）。</span></li>
+        <li><span>听 Mac 的声音</span><span>点喇叭 <b>Audio</b>（6）。有回声时可以先关掉喇叭，手机麦克风仍能传声音。</span></li>
+        <li><span>跟 Mac 说话</span><span>打开 Glass 后，第一次轻点画面通常会自动开麦。<b>Microphone</b>（7）白色表示关，蓝色表示语音通道已接通。黄色时正在连接、重连或系统暂时静音。红色表示已停止，点一下重试。</span></li>
+        <li><span>在 Codex 里听写</span><span>等 Glass 的麦克风变蓝，再点 Mac 上 Codex 或其他 App 里的麦克风开始说话。要确认有没有压缩，再到 <b>••• More › Stats</b> 看 <b>Mic · Opus</b>。</span></li>
+        <li><span>看说话音量</span><span>打开 <b>••• More › Show microphone activity</b>。麦克风旁三条竖线随手机收到的声音变化。默认关闭，关掉音量条仍然能说话。</span></li>
+        <li><span>用流量开麦</span><span>保持 <b>••• More › Compressed microphone</b> 打开。它默认开启，关掉会切回更耗流量的 PCM。只有浏览器和这台 Mac 都支持时才显示这个选项。</span></li>
+        <li><span>暂停或关麦</span><span>点蓝色麦克风立即关掉，本页重连也不会再开。要让下次打开 Glass 也保持关闭，关掉 <b>••• More › Auto-enable microphone</b>。这项设置只管下次打开。</span></li>
+        <li><span>切去别的 App</span><span>开麦时切到后台会让出麦克风，回到 Glass 会恢复。画中画仍算在用，离开前需要静音就手动关麦。</span></li>
+      </ul>
+    </div>
+    <div>
+      <h3>麦克风出问题</h3>
+      <ul class="rows">
+        <li><span>开了没声音</span><span>在最近任务里划掉 Chrome，再从 Glass 图标打开。</span></li>
+        <li><span>不弹授权框</span><span>别的 app 开着悬浮窗时 Chrome 不弹，先关掉悬浮窗。</span></li>
+        <li><span>说话断断续续</span><span>看到 <b>Reconnecting the microphone…</b> 时先停一下，恢复 <b>Mic · Opus</b> 再继续。卡住时说的话不会补传。如果显示 <b>Microphone stopped</b>，轻点 Glass 麦克风重试。也可以用 <a href="#compose">✎</a> 和 Gboard 听写，检查好再发。</span></li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="trouble">
+  <div class="wrap two">
+    <div>
+      <h2>画面卡住或连不上 Mac</h2>
+      <ol class="flow">
+        <li><span>1</span><div>点一下 Mac 的菜单栏，看菜单能不能展开。桌面静止时，<a href="#stats">Stats</a> 里出现 <b>0 fps</b> 也可能正常。</div></li>
+        <li><span>2</span><div>画面确实不动就等几秒。Glass 检测到传输中断或严重积压会自动重连，恢复时间取决于网络。</div></li>
+        <li><span>3</span><div>仍然没画面，先备份没发出的草稿，再从最近任务里划掉 Glass，点主屏幕图标重新打开。刚才发过文字的话，<a href="#retry">先看有没有贴上</a>。</div></li>
+        <li><span>4</span><div>确认 Tailscale 已连接。试着重新连接 Tailscale，或换到稳定的 Wi-Fi。还能连上但画面很慢时，可以先用 <b>&gt;_ Terminal</b>（14）做文字工作。</div></li>
+        <li><span>5</span><div>还不行就记下出问题的时间、用的是 Wi-Fi 还是流量，以及 Stats 最后一行。查 log 时用这些信息定位那次连接。</div></li>
+      </ol>
+    </div>
+    <div>
+      <h3>更新后第一次打开有点慢</h3>
+      <p>第一次打开新版会下载脚本。下次打开，Glass 会先向 Mac 核对版本，版本相同就能复用手机里的脚本。正常打开就行，不用定期刷新或清缓存。</p>
+      <ul class="rows">
+        <li><span>看到更新提示</span><span>手机上先别点更新。这套 Glass 用了个人源码库里的改动，升级要在 Mac 上一起核对。</span></li>
+        <li><span>清过 Chrome 数据</span><span>这台 Android 手机可以在 Glass 网址加 <code>?decoder=sw</code> 打开一次，重新选用软件解码。再检查自动弹键盘和麦克风设置。</span></li>
+        <li><span>网址已有参数</span><span>有了 <code>?</code> 就用 <code>&amp;</code> 追加参数。如果网址里有 <code>#</code>，把参数放在它前面。例如 <code>?decoder=sw&amp;mic=0</code>。</span></li>
+      </ul>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer class="band">
+  <div class="wrap">
+    <p><a href="#top">回到开头</a>　<a href="#contents">回到目录</a></p>
+    <p>Glass 0.20.0 · 个人版 avc · 改动 1–24 · 2026-12-15</p>
+    <p>相册图标来自一加手机，Glass 截图来自测试模式。蓝绿色块代表 Mac 桌面，prompt 和网络延迟都是示例。</p>
+  </div>
+</footer>
+
+<script>
+{
+  for (const section of document.querySelectorAll('main > section')) {
+    section.insertAdjacentHTML('beforeend', '<a class="back" href="#contents">↑ 回到目录</a>');
+  }
+  // 横坐标是每个图标中心占截图宽度的百分比。编号放到两排图标外侧。
+  const topRow = [9.57,18.25,28.31,36.98,45.66,55.72,64.39,74.45,83.13,91.8];
+  const bottomRow = [16.87,25.55,34.23,44.28,52.96,63.02,71.69,81.75,91.8];
+  const shot = document.getElementById('tbshot');
+  shot.insertAdjacentHTML('beforeend', [...topRow, ...bottomRow].map((x, i) =>
+    `<span class="badge" aria-hidden="true" style="left:${x}%;top:${i < topRow.length ? 12 : 88}%">${i + 1}</span>`).join(''));
+}
+</script>
+</body>
+</html>

@@ -1,6 +1,7 @@
 // Main thread: wires input, UI and the worker together. Video and networking live
 // in worker.js so the main thread only handles input and small DOM updates.
 
+import { voiceAvailable, VOICE_PORT } from './voice-link.js';
 import { Input, inputEvent } from './proto.js';
 import { attachInput } from './input.js';
 import { attachGamepads } from './gamepad.js';
@@ -29,6 +30,11 @@ import { createViewerKeys } from './viewer-keys.js';
 // Shortcuts iPadOS keeps for itself (no web page or app can capture them), sent as one tap.
 const CMD = K.MetaLeft;
 const SHORTCUTS = [
+  // avc patch (write, then send): see compose.
+  { label: 'Write, then send', keysLabel: '✎', compose: true },
+  // avc patch (paste from this device): see pasteFromDevice.
+  { label: 'Paste from this device', keysLabel: '⌘V', keys: [CMD, K.KeyV], paste: 'cmd' },
+  { label: 'Picture into a terminal', keysLabel: '⌃V', keys: [K.ControlLeft, K.KeyV], paste: 'terminal' },
   { label: 'App switcher', keysLabel: '⌘⇥', keys: [CMD, K.Tab] },
   { label: 'Spotlight', keysLabel: '⌘Space', keys: [CMD, K.Space] },
   { label: 'Mission Control', keysLabel: '⌃↑', keys: [K.ControlLeft, K.ArrowUp] },
@@ -60,6 +66,25 @@ const DECODER_CHOICES = ['hw-lowlatency', 'hw', 'sw', 'auto'];
     storage((s) => (choice ? s.setItem(DECODER_KEY, choice) : s.removeItem(DECODER_KEY)));
   }
 }
+// avc patch (low data): ?lowdata=1 turns it on, ?lowdata=0 off (kept, like ?decoder).
+const LOW_DATA_KEY = 'glass.lowData';
+{
+  const asked = new URLSearchParams(location.search).get('lowdata');
+  if (asked !== null) storage((s) => (asked === '1' ? s.setItem(LOW_DATA_KEY, '1') : s.removeItem(LOW_DATA_KEY)));
+}
+// avc patch (low data on cellular): on a phone network Low data is on whatever was saved; on
+// Wi-Fi or Ethernet the saved choice applies again. A change by hand on cellular holds until
+// the network changes or the page reloads, and isn't saved. ?autolowdata=0 stops this in
+// this browser, ?autolowdata=1 brings it back (kept, like ?mic).
+const AUTO_LOW_DATA_KEY = 'glass.autoLowData';
+{
+  const asked = new URLSearchParams(location.search).get('autolowdata');
+  if (asked !== null) storage((s) => (asked === '0' ? s.setItem(AUTO_LOW_DATA_KEY, '0') : s.removeItem(AUTO_LOW_DATA_KEY)));
+}
+const autoLowData = storage((s) => s.getItem(AUTO_LOW_DATA_KEY)) !== '0';
+// 'none' (between networks) and unknown types leave things as they are.
+const knownNetType = () => (['cellular', 'wifi', 'ethernet'].includes(navigator.connection?.type) ? navigator.connection.type : null);
+let netType = knownNetType();
 const PC_KEYBOARD_KEY = 'glass.pcKeyboard';
 const MACHINE_KEY = 'glass.machine';
 const REMOTES_KEY = 'glass.remotes'; // computers opened from anywhere, for glassdesk.dev/computers
@@ -166,9 +191,12 @@ const token = appParam ? undefined : hashToken ?? storage((s) => s.getItem(token
 const query = new URLSearchParams(location.search);
 const openParam = query.get('open');
 // Kept for this tab until it's delivered: a reload before the first welcome mustn't lose it.
-if (query.has('shared')) { try { sessionStorage.setItem('glass.shared', '1'); } catch {} }
-const sharedParam = query.has('shared') || (() => {
-  try { return sessionStorage.getItem('glass.shared') === '1'; } catch { return false; }
+const sharedParam = (() => {
+  const id = query.get('shared');
+  try {
+    if (id) sessionStorage.setItem('glass.shared', id);
+    return id || sessionStorage.getItem('glass.shared');
+  } catch { return id; }
 })();
 const displayParam = query.get('display');
 // A machine to open: from a per-machine app shortcut (?machine=dns) or a web+glass:// link.
@@ -258,6 +286,16 @@ let appSent = '';
 let perms = { input: true, clipboard: true, files: true, owner: true };
 let features = {};
 let sharpWanted = storage((s) => s.getItem(SHARP_KEY)) === '1';
+// avc patch (low data): ask for a smaller picture than this screen's device pixels (see setLowData).
+let lowData = storage((s) => s.getItem(LOW_DATA_KEY)) === '1';
+let lowDataAuto = false; // avc patch: on because this is a phone network, not saved
+const ADAPT_KEY = 'glass.adaptLowData';
+let adaptLowData = storage((s) => s.getItem(ADAPT_KEY)) !== '0';
+let smallPicture = false;
+let slowSamples = 0;
+let clearSamples = 0;
+if (!lowData && autoLowData && netType === 'cellular') lowData = lowDataAuto = true;
+if (lowData) sharpWanted = false;
 let sharpPending = false; // to ask for once the first picture is up
 let sharpMode = 'off'; // what the host is doing: 'off', 'sharp' or '4:2:2'
 let deniedMsg; // why the host last turned us away
@@ -331,6 +369,335 @@ function sendClip({ text = '', html, image }, paste = false) {
   else control({ t: 'clipboard', text, ...(html && { html }), paste });
 }
 
+// avc patch (paste from this device): a tap in the ⌘ menu (or the shortcut bar) puts what
+// was copied here, text or a picture, on the Mac and pastes it, with no keyboard needed.
+// The browser asks once to see the clipboard. 'cmd': the Mac presses ⌘V, for text anywhere
+// and pictures in ordinary apps. 'terminal': a picture goes onto the Mac clipboard on its own
+// and, once the Mac reports it there, ⌃V is pressed: that is how Codex and Claude Code take
+// a picture in a terminal. Text there is pasted with ⌘V as usual.
+async function readDeviceClipboard() {
+  if (!navigator.clipboard?.read) return { text: await navigator.clipboard.readText() };
+  const clip = { text: '' };
+  // read() is called before the first await, still inside the tap.
+  for (const item of await navigator.clipboard.read()) {
+    const get = (type) => (item.types.includes(type) ? item.getType(type) : undefined);
+    if (!clip.text) clip.text = (await (await get('text/plain'))?.text()) ?? '';
+    clip.html ??= await (await get('text/html'))?.text();
+    clip.image ??= await get('image/png');
+  }
+  return clip;
+}
+// The host broadcasts clipboard changes, without request IDs. Only one operation may
+// issue a follow-up key. A different connection must never inherit that key.
+let pendingClip;
+let macClipboard = true;
+function resetClipboard() {
+  shareGeneration++;
+  clearSharedPicture();
+  const op = pendingClip;
+  pendingClip = undefined;
+  op?.cancel?.();
+  lastMacClipboard = undefined;
+  for (const w of clipboardWaiters.splice(0)) w.reject(new Error('connection changed'));
+}
+async function withClipboard(run, text) {
+  if (!live || !perms.input || !perms.clipboard) {
+    ui.toast({ text: live ? 'This connection does not allow pasting.' : 'Wait for the Mac to reconnect before sending.', kind: 'error' });
+    return;
+  }
+  let retry = false;
+  if (pendingClip) {
+    if (!pendingClip.late) {
+      ui.toast({ text: 'Still waiting for the previous paste.', timeout: 2500 });
+      return;
+    }
+    // After the timeout the user can still choose to retry. Retire the old listener.
+    retry = text !== undefined && sameText(text, pendingClip.text);
+    if (retry && !window.confirm('The previous paste may still arrive. Paste again without pressing Return?')) return;
+    pendingClip.cancel?.();
+  }
+  clearSharedPicture();
+  const op = { text, retry };
+  pendingClip = op;
+  try {
+    await run(op);
+  } finally {
+    if (op === pendingClip) pendingClip = undefined;
+  }
+}
+// One timer for the entire wait. Ignore unrelated reports without re-enqueuing a
+// waiter while the same message is being dispatched.
+function macReports(op, matches, timeoutMs) {
+  return new Promise((resolve) => {
+    const finish = (matched) => {
+      clearTimeout(timer);
+      op.onClip = op.cancel = undefined;
+      resolve(matched);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    op.cancel = () => finish(false);
+    op.onClip = (clip) => { if (matches(clip)) finish(true); };
+  });
+}
+function pasteFromDevice(mode) {
+  if (sharedPicture) return pasteSharedPicture(mode);
+  return withClipboard((op) => pasteClipboard(op, mode));
+}
+async function pasteClipboard(op, mode) {
+  log('info', 'paste from this device: reading the clipboard', { mode });
+  let clip;
+  // The browser's question about the clipboard can go unseen; say what it's waiting for.
+  const slow = setTimeout(() => ui.toast({ text: 'Waiting to read the clipboard: allow it if the browser asks.', timeout: 6000 }), 10_000);
+  op.cancel = () => clearTimeout(slow);
+  try {
+    clip = await readDeviceClipboard();
+  } catch (e) {
+    if (op !== pendingClip) return;
+    log('info', `paste from this device: ${e.message ?? e}`);
+    ui.toast({ text: "Couldn't read what was copied here. Allow the clipboard when the browser asks.", kind: 'error' });
+    return;
+  } finally {
+    clearTimeout(slow);
+    op.cancel = undefined;
+  }
+  if (op !== pendingClip) return;
+  if (!clip.text && !clip.image && !clip.html) {
+    ui.toast({ text: 'Nothing copied here yet.', timeout: 3000 });
+    return;
+  }
+  log('info', 'paste from this device', { mode, length: clip.text.length, html: Boolean(clip.html), image: clip.image?.size });
+  if (mode !== 'terminal' || !clip.image) {
+    sendClip(clip, true);
+    return;
+  }
+  if (clip.image.size > MAX_CLIPBOARD_IMAGE) {
+    sendClip({ image: clip.image }); // says it's too big
+    return;
+  }
+  const t = ui.toast({ text: 'Sending the picture…', timeout: 0 });
+  // The Mac echoes HTML alongside the image flag. Correlate this terminal
+  // paste without downloading the image again or changing its pixels or text.
+  const receipt = macClipboard ? `<!--glass:${crypto.randomUUID()}-->` : undefined;
+  const there = macReports(op, (c) => c.image && (!receipt || c.html === receipt), 30_000);
+  sendClip({ image: clip.image, html: receipt });
+  const arrived = await there;
+  if (op !== pendingClip) {
+    t.update({ text: 'Connection changed. No ⌃V sent.' });
+    t.dismiss(4000);
+  } else if (arrived) {
+    input.sendCombo([K.ControlLeft, K.KeyV]);
+    t.update({ text: 'Picture pasted with ⌃V' });
+    t.dismiss(1500);
+    log('info', 'paste from this device: picture on the Mac, sent ⌃V');
+  } else {
+    t.update({ text: "The picture didn't reach the Mac. Try again, or share it to Glass as a file." });
+    t.dismiss(5000);
+    log('warn', 'paste from this device: the Mac never reported the picture');
+  }
+}
+
+// avc patch (write, then send): a box to type or dictate in first (✎ in the ⌘ menu, on the
+// shortcut bar and on the key bar above the keyboard). Nothing reaches the Mac while you
+// write; Send puts it all on the Mac's clipboard and presses ⌘V, in one go, and Send ⏎ also
+// presses Return once the Mac has it (Codex, a chat box). The draft stays on this device
+// until the Mac reports that text on its clipboard, so a dropped link loses nothing. The box
+// sits at the top, clear of the keyboard whether it's docked or floating.
+const COMPOSE_DRAFT_KEY = 'glass.composeDraft';
+const COMPOSE_ECHO_MS = 15_000;
+const COMPOSE_LATE_MS = 120_000; // still listening after that, to clear the draft
+const sameText = (a, b) => a === b || a?.replace(/\r\n?/g, '\n') === b.replace(/\r\n?/g, '\n');
+const compose = (() => {
+  const box = document.getElementById('compose');
+  const field = document.getElementById('compose-text');
+  const note = document.getElementById('compose-note');
+  const sendButtons = [document.getElementById('compose-send'), document.getElementById('compose-send-return')];
+  const vv = window.visualViewport;
+  const isOpen = () => !box.classList.contains('hidden');
+  field.value = storage((s) => s.getItem(COMPOSE_DRAFT_KEY)) ?? '';
+  let revision = 0;
+  let saved = true;
+  const save = () => {
+    saved = storage((s) => {
+      if (field.value) s.setItem(COMPOSE_DRAFT_KEY, field.value);
+      else s.removeItem(COMPOSE_DRAFT_KEY);
+      return true;
+    });
+  };
+  const refresh = () => {
+    for (const b of sendButtons) b.disabled = !field.value.trim();
+    note.textContent = !saved ? 'Draft not saved. Keep this page open.' :
+      field.value ? `${field.value.length} characters, kept here until sent` : 'Stays on this device until you send it';
+  };
+  function clearSent(text, sentRevision) {
+    if (revision !== sentRevision || field.value !== text) return;
+    // Another tab may have saved a newer draft while the reply was in flight.
+    storage((s) => { if (s.getItem(COMPOSE_DRAFT_KEY) === text) s.removeItem(COMPOSE_DRAFT_KEY); });
+    field.value = '';
+    saved = true;
+    refresh();
+  }
+  // Keep the buttons above a docked keyboard (the layout viewport's bottom is behind it):
+  // the text area gives up height to what's visible.
+  const fit = () => {
+    if (!isOpen()) return;
+    const bottom = vv ? vv.offsetTop + vv.height : innerHeight;
+    const f = field.getBoundingClientRect();
+    const below = box.getBoundingClientRect().bottom - f.bottom; // the buttons and padding
+    field.style.maxHeight = `${Math.max(48, bottom - f.top - below - 8)}px`;
+  };
+  vv?.addEventListener('resize', fit);
+  vv?.addEventListener('scroll', fit);
+  field.addEventListener('input', () => { revision++; save(); refresh(); });
+  field.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') { e.preventDefault(); hide(); }
+    else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); if (!e.repeat) send(true); }
+  });
+  // A menu finishing its close, or a delayed automatic Keyboard chip, can refocus
+  // the hidden field while the user is still typing their local draft.
+  keySink.addEventListener('focus', () => { if (isOpen()) field.focus({ preventScroll: true }); });
+  document.getElementById('compose-hide').addEventListener('click', () => hide());
+  sendButtons[0].addEventListener('click', () => send(false));
+  sendButtons[1].addEventListener('click', () => send(true));
+  function open() {
+    box.classList.remove('hidden');
+    refresh();
+    fit();
+    field.focus({ preventScroll: true });
+    // A menu that closes hands the focus back to its button a moment later: take it back.
+    for (const ms of [80, 400]) setTimeout(() => isOpen() && document.activeElement !== field && field.focus({ preventScroll: true }), ms);
+    log('info', 'write, then send: open', { draft: field.value.length });
+  }
+  function hide() {
+    box.classList.add('hidden');
+    field.blur();
+  }
+  function send(withReturn) {
+    const text = field.value;
+    if (!text.trim()) return;
+    // Retrying identical text: the old echo and the new one are indistinguishable.
+    return withClipboard((op) => deliver(op, text, revision, withReturn && !op.retry), text);
+  }
+  async function deliver(op, text, sentRevision, withReturn) {
+    hide();
+    const matches = (c) => sameText(c.text, text);
+    const there = macReports(op, matches, COMPOSE_ECHO_MS);
+    sendClip({ text }, true);
+    log('info', 'write, then send: sent', { length: text.length, return: withReturn });
+    const t = ui.toast({ text: 'Sending…', timeout: 0 });
+    const arrived = await there;
+    if (arrived && withReturn && op === pendingClip) {
+      // The Mac pasted it as it set its clipboard; give the app a moment before Return.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    if (op !== pendingClip) {
+      t.update({ text: 'Connection changed. Check the Mac before sending again. Your draft is kept.' });
+      t.dismiss(6000);
+      return;
+    }
+    if (arrived) {
+      if (withReturn) input.sendCombo([K.Enter]);
+      clearSent(text, sentRevision);
+      t.update({ text: op.retry ? 'Check the paste before pressing Return.' : withReturn ? 'Sent, and pressed Return' : 'Sent' });
+      t.dismiss(1200);
+      log('info', 'write, then send: on the Mac', { return: withReturn });
+    } else {
+      // On a jammed link the Mac's report can come much later than the paste itself: keep
+      // the draft, say so, and still listen for it, so a second Send doesn't paste it twice.
+      t.update({ text: "No word from the Mac yet, so Return wasn't pressed. It may still arrive: check the Mac before sending again. Your text is kept." });
+      t.dismiss(8000);
+      log('warn', 'write, then send: no report from the Mac yet');
+      op.late = true;
+      if (await macReports(op, matches, COMPOSE_LATE_MS) && op === pendingClip) {
+        clearSent(text, sentRevision);
+        ui.toast({ text: withReturn ? 'Your text reached the Mac after all. Return wasn\'t pressed.' : 'Your text reached the Mac after all.', timeout: 6000 });
+        log('info', 'write, then send: on the Mac, late');
+      }
+    }
+  }
+  return { open, hide, get isOpen() { return isOpen(); } };
+})();
+
+// avc 24: a single shared photo uses the Mac clipboard. A tap pastes only the
+// confirmed item; the device clipboard and the file transfer path stay separate.
+const shareBox = document.getElementById('shared-picture');
+const sharePaste = document.getElementById('shared-paste');
+const shareLabel = document.getElementById('shared-label');
+let shareGeneration = 0, readingShare = false, sharedPicture, shareExpiry;
+function clearSharedPicture() {
+  clearTimeout(shareExpiry);
+  sharedPicture?.op.cancel?.();
+  sharedPicture = undefined;
+  sharePaste.disabled = true;
+  shareBox.classList.add('hidden');
+}
+function pictureMatches(clip) {
+  return Boolean(sharedPicture && clip?.image && clip.html === sharedPicture.receipt);
+}
+function pictureAllowed() {
+  return live && macClipboard && perms.input && perms.clipboard && !document.hidden;
+}
+function pasteSharedPicture(mode) {
+  if (!sharedPicture?.ready || pendingClip) return;
+  if (!pictureAllowed() || !pictureMatches(lastMacClipboard) ||
+      sharedPicture.session !== session || sharedPicture.host !== currentHost) {
+    clearSharedPicture();
+    return;
+  }
+  const active = document.activeElement;
+  if (compose.isOpen || (active !== keySink && (active?.isContentEditable || active?.matches?.('input,textarea')))) {
+    ui.toast({ text: 'Select a field on the Mac first.' });
+    return;
+  }
+  // Consume before sending. Keep the disabled button under the finger for a double tap.
+  sharedPicture.ready = false;
+  sharePaste.disabled = true;
+  clearTimeout(shareExpiry);
+  const terminal = mode === 'terminal';
+  input.sendCombo([terminal ? K.ControlLeft : K.MetaLeft, K.KeyV]);
+  shareLabel.textContent = terminal ? '⌃V sent' : '⌘V sent';
+  shareExpiry = setTimeout(clearSharedPicture, 650);
+}
+shareBox.addEventListener('pointerdown', e => e.preventDefault());
+sharePaste.addEventListener('click', () => pasteSharedPicture('cmd'));
+document.getElementById('shared-dismiss').addEventListener('click', clearSharedPicture);
+
+function isSinglePicture(files) {
+  if (files.length !== 1) return false;
+  const [file] = files;
+  return /^image\//i.test(file.type) || ((!file.type || file.type === 'application/octet-stream') &&
+    /\.(?:png|jpe?g|webp|gif|heic|heif|avif|bmp|tiff?)$/i.test(file.name));
+}
+async function copySharedPicture(image) {
+  if (!pictureAllowed() || !image.size || image.size > MAX_CLIPBOARD_IMAGE) {
+    ui.toast({ text: image.size > MAX_CLIPBOARD_IMAGE
+      ? 'Picture over 8 MB. Use ↑ Send files for the original.'
+      : 'Cannot copy this picture. Check the Mac clipboard permission.', kind: 'error', timeout: 6500 });
+    return;
+  }
+  await withClipboard(async op => {
+    const picture = sharedPicture = {
+      op, receipt: `<!--glass:${crypto.randomUUID()}-->`, session, host: currentHost, ready: false,
+    };
+    shareLabel.textContent = 'Copying picture…';
+    sharePaste.disabled = true;
+    shareBox.classList.remove('hidden');
+    const there = macReports(op, clip => clip.image && clip.html === picture.receipt, 30000);
+    sendClip({ image, html: picture.receipt });
+    const ok = await there;
+    if (op !== pendingClip || sharedPicture !== picture) return;
+    if (!ok || !pictureAllowed() || !pictureMatches(lastMacClipboard)) {
+      clearSharedPicture();
+      ui.toast({ text: 'Picture not confirmed. Share again or use ↑ Send files.', kind: 'error', timeout: 6000 });
+      return;
+    }
+    picture.ready = true;
+    shareLabel.textContent = 'On Mac clipboard';
+    sharePaste.disabled = false;
+    shareExpiry = setTimeout(clearSharedPicture, 60000);
+  });
+}
+
 const statusEl = document.getElementById('status');
 // Friendly machine names from the last machines.json, by machine id.
 let machineNames = {};
@@ -354,7 +721,10 @@ const input = attachInput({
   control,
   nextClipboard,
   onMacCopy: (clip) => copyRich(clip),
-  onPaste: (clip) => sendClip(clip, true),
+  onPaste: (clip) => {
+    clearSharedPicture();
+    sendClip(clip, true);
+  },
   localShortcut: (e) => viewerKeys.match(e),
   onLocalShortcut: (action) => (action === 'fullscreen' ? toggleFullscreen() : toggleStats()),
   swapCmdOption: storage((s) => s.getItem(SWAP_KEY)) === '1',
@@ -364,7 +734,9 @@ const input = attachInput({
     zoomScale = s;
     queueViewport();
     annotator.invalidate();
-    document.getElementById('zoom-pill').classList.toggle('hidden', s === 1);
+    // avc patch (no zoom pill): keep the screen clean while zoomed. Pinching back to about 1x
+    // resets the zoom by itself (input.js), so the Reset button isn't needed.
+    document.getElementById('zoom-pill').classList.add('hidden');
     document.getElementById('zoom-level').textContent = `${s.toFixed(1)}×`;
     cursor.refresh();
   },
@@ -375,11 +747,62 @@ const cursor = createCursor({
   screens,
   overlay: document.getElementById('remote-cursor'),
   contentRect: (el) => input.contentRect(el),
-  onWanted: (on) => worker.postMessage({ type: 'localCursor', on }),
+  // avc patch: trackpad mode draws its own pointer (#tp-cursor) and still wants the host's
+  // position, so that pointer can jump to the Mac's when something else moves it (the Mac's
+  // own mouse, an agent). Saying "draws its own" keeps the position coming and the pointer
+  // out of the video, which would otherwise show a second, lagging one.
+  onWanted: () => worker.postMessage({ type: 'localCursor', on: true }),
 });
 document.getElementById('zoom-reset').addEventListener('click', () => input.resetZoom());
 let micContext;
 let micStream;
+const VOICE_PREF = 'glass.compressedVoice';
+const MIC_AUTO_KEY = 'glass.micAuto';
+const METER_KEY = 'glass.micActivity';
+let useOpus = storage(s => s.getItem(VOICE_PREF)) !== '0';
+let micActivity = storage(s => s.getItem(METER_KEY)) === '1';
+let micAuto = storage(s => s.getItem(MIC_AUTO_KEY)) !== '0';
+// Keep old bookmarks working, without overriding a later menu choice on refresh.
+if (query.has('mic')) {
+  micAuto = query.get('mic') !== '0';
+  storage(s => s.setItem(MIC_AUTO_KEY, micAuto ? '1' : '0'));
+  const url = new URL(location.href);
+  url.searchParams.delete('mic');
+  history.replaceState(history.state, '', url);
+}
+let voiceHere = false, voiceSession, voiceMode = '', voiceInfo = '';
+let micCapture = 0, micMuted = false, micState = 'off';
+const meter = document.querySelector('#btn-mic .mic-meter');
+function routeVoice() {
+  worker.postMessage({ type: 'micRoute', session: voiceSession, opus: voiceHere && useOpus });
+  ui.setVoice(voiceHere, useOpus, { auto: micAuto, activity: micActivity });
+}
+function syncMicActivity() {
+  const show = micActivity && micState === 'live';
+  worker.postMessage({ type: 'micActivity', on: show });
+  const labels = {
+    off: 'Microphone off', connecting: 'Microphone connecting', retrying: 'Microphone reconnecting',
+    muted: 'Microphone muted', error: 'Microphone stopped. Tap to retry',
+    live: 'Microphone on · ' + (voiceMode === 'opus' ? 'Opus' : 'PCM'),
+  };
+  ui.setMicrophone(micState, labels[micState], show);
+}
+// The permission prompt, a live local track and a ready uplink are different states.
+function refreshMic() {
+  micState = voiceMode === 'failed' ? 'error' : !voiceMode ? 'off' :
+    micMuted ? 'muted' : voiceMode === 'opus' || voiceMode === 'pcm' ? 'live' : voiceMode;
+  syncMicActivity();
+  if (statsVisible && lastStats) renderHud(lastStats);
+}
+function showMicMode(mode) {
+  voiceInfo = '';
+  voiceMode = mode;
+  document.getElementById('btn-mic').dataset.voice = mode;
+  refreshMic();
+}
+function currentMicMessage(data) {
+  return micStream && data.session === voiceSession && data.capture === micCapture;
+}
 const gamepads = attachGamepads({
   send,
   log,
@@ -405,6 +828,17 @@ function onRecording({ on, path }) {
 
 // Arrow keys over the on-screen keyboard, and the keyboard up when a text field has focus.
 const keyBar = mobile ? createKeyBar({ keySink: document.getElementById('keys'), screens, sendCombo: (keys) => input.sendCombo(keys), K, storage, watch: (on) => control({ t: 'watchTextFocus', on }) }) : null;
+// avc patch (write, then send): ✎ on the key bar moves the typing into the box.
+if (keyBar) {
+  const b = Object.assign(document.createElement('button'), { type: 'button', textContent: '✎', title: 'Write, then send' });
+  b.setAttribute('aria-label', 'Write, then send');
+  b.addEventListener('pointerdown', (e) => e.preventDefault()); // the keyboard stays up
+  b.addEventListener('click', () => compose.open());
+  const wrap = document.createElement('ui-toolbar-button');
+  wrap.append(b);
+  const bar = document.getElementById('key-bar');
+  bar.insertBefore(wrap, bar.querySelector('.hide')?.parentElement ?? null);
+}
 
 const ui = createUI({
   onOpenMachines: loadMachines,
@@ -412,6 +846,7 @@ const ui = createUI({
   onSelectMachine: (m) => switchMachine(machineId(m), m.name),
   onSelectDisplay: (id) => selectDisplay(id),
   onSharp: (on) => {
+    if (on && lowData) setLowData(false); // avc patch: sharp text wants full size
     sharpWanted = on;
     sharpPending = false;
     storage((s) => s.setItem(SHARP_KEY, on ? '1' : '0'));
@@ -421,6 +856,15 @@ const ui = createUI({
     // Back to sizing by this screen: the host ignored our viewport while sharp.
     if (!on) queueViewport(true);
     log('info', `sharp text ${on ? 'on' : 'off'}`);
+  },
+  lowData, // avc patch (low data)
+  lowDataAuto,
+  onLowData: (on) => setLowData(on),
+  adaptLowData,
+  onAdaptLowData: (on) => {
+    adaptLowData = on;
+    storage((s) => s.setItem(ADAPT_KEY, on ? '1' : '0'));
+    resetPictureSize();
   },
   onListWindows: () => control({ t: 'listWindows' }),
   onSelectWindow: (id) => {
@@ -452,14 +896,17 @@ const ui = createUI({
     input.setSwapCmdOption(on);
     log('info', `swap cmd/option ${on ? 'on' : 'off'}`);
   },
-  onShortcut: (sc) => input.sendCombo(sc.keys),
+  onShortcut: (sc) => (sc.compose ? compose.open() : sc.paste ? pasteFromDevice(sc.paste) : input.sendCombo(sc.keys)), // avc patch
   resolution: resolutionMode,
   onResolution: (mode) => setResolution(mode),
   fitSizes: () => fitSizes(),
   deviceName: () => deviceLabel().replace(/^.* on /, ''),
-  onKeyboard: () => input.focusKeys(),
+  onKeyboard: () => {
+    if (!inputAllowed) return;
+    if (!keyBar?.available) return input.focusKeys();
+    ui.setKeyboardMode(keyBar.toggleMode());
+  },
   viewerKeys,
-  autoKeyboard: keyBar && { available: () => keyBar.available, on: () => keyBar.auto, set: (on) => keyBar.setAuto(on) },
   onUploadFiles: uploadFiles,
   onRequestFiles: () => {
     control({ t: 'pickFiles' });
@@ -467,6 +914,24 @@ const ui = createUI({
   },
   onAudio: toggleAudio,
   onMic: toggleMic,
+  onMicActivity: (on) => {
+    micActivity = on;
+    storage(s => s.setItem(METER_KEY, on ? '1' : '0'));
+    syncMicActivity();
+  },
+  onMicAuto: (on) => {
+    micAuto = on;
+    storage(s => s.setItem(MIC_AUTO_KEY, on ? '1' : '0'));
+    // The preference governs future page loads. It never starts a live capture.
+    cancelAutoMic();
+  },
+  onVoice: (on) => {
+    useOpus = on;
+    storage(s => s.setItem(VOICE_PREF, on ? '1' : '0'));
+    if (micStream) showMicMode('connecting');
+    routeVoice();
+    if (!on) ui.toast({ text: 'Original microphone audio uses more mobile data.', timeout: 3500 });
+  },
   onFullscreen: toggleFullscreen,
   onToggleStats: toggleStats,
   onPrivacy: (on) => control({ t: 'privacy', on }),
@@ -666,6 +1131,7 @@ if (standalone && !(navigator.keyboard?.lock && document.documentElement.request
   document.getElementById('btn-fullscreen').classList.add('hidden');
 }
 log('info', 'display mode', { standalone: !!standalone });
+if (lowData) log('info', lowDataAuto ? 'low data on (cellular)' : 'low data on'); // avc patch
 
 // A page can be reported hidden while it is on screen and in use: Edge on Windows did, for
 // minutes at a time (its window-occlusion check misfires, e.g. under an always-on-top
@@ -716,7 +1182,10 @@ const device = createDevice({
   input,
   screens,
   streams: () => (rtpVideo ? videos : canvases).slice(0, streamCount),
-  sendClip: (clip) => sendClip(clip),
+  // A delayed 'Sync clipboard' must not overwrite a picture shared from Photos.
+  sendClip: (clip) => {
+    if (!readingShare && !sharedPicture && !pendingClip) sendClip(clip);
+  },
   displays: () => displays,
   onFloatWindow: (open) => {
     floatWindow = open;
@@ -753,6 +1222,8 @@ if (machineParam && !remoteKey) {
   storage((s) => (id === homeHost ? s.removeItem(MACHINE_KEY) : s.setItem(MACHINE_KEY, id)));
 }
 let currentHost = storage((s) => s.getItem(MACHINE_KEY)) ?? homeHost;
+// A fallback connection must never inherit another computer's pending share.
+const shareHost = currentHost;
 let machineFailures = 0;
 let machineTimer;
 
@@ -893,6 +1364,7 @@ const videoSizes = [];
 let status = 'connecting…';
 let codec = '';
 let statsCount = 0;
+let lastStats;
 let loggedPeak = 0; // the highest audioPeak since stats were last logged
 let targetMbps;
 let displays = [];
@@ -905,6 +1377,7 @@ worker.onmessage = ({ data }) => {
   switch (data.type) {
     case 'cursor':
       cursor.setPosition(data.pos);
+      input.followHost(data.pos); // avc patch
       break;
     case 'connected':
       reloadIfUpdated('reconnect');
@@ -918,7 +1391,14 @@ worker.onmessage = ({ data }) => {
       // Logs wait (in log.js) until the next session is signed in.
       if (status !== 'connected') {
         setLogSink(undefined);
+        // Keep the smaller first picture on reconnect, never reuse old samples.
+        slowSamples = clearSamples = 0;
         live = false;
+        voiceSession = undefined;
+        keyBar?.connected(false);
+        cancelAutoMic();
+        if (micStream) showMicMode('connecting');
+        resetClipboard();
         clearTimeout(rtpCheck);
         terminal.setConnected(false);
       }
@@ -942,6 +1422,7 @@ worker.onmessage = ({ data }) => {
     case 'stats':
       // Over RTP the worker sees no video; the connection's own stats describe it.
       if (rtpVideo) data = { ...data, ...rtpStats };
+      adaptPictureSize(data.linkLagMs);
       // Logged every fifth: with the loudest sound since the last one logged.
       loggedPeak = Math.max(loggedPeak, data.audioPeak ?? 0);
       if (++statsCount % 5 === 0) {
@@ -949,7 +1430,8 @@ worker.onmessage = ({ data }) => {
         loggedPeak = 0;
       }
       if (data.fps > 0 && pictureUp()) hideStatus();
-      renderHud(data);
+      lastStats = data;
+      if (statsVisible) renderHud(data);
       break;
     case 'firstFrame':
       window.glassFirstFrame ??= performance.now();
@@ -991,6 +1473,26 @@ worker.onmessage = ({ data }) => {
     case 'clipboardImage':
       macImages.received(data.image, data.id);
       break;
+    case 'micLevel':
+      if (currentMicMessage(data) && micActivity && micState === 'live') {
+        meter.style.setProperty('--level', String(data.level));
+      }
+      break;
+    case 'voiceMode':
+      if (!currentMicMessage(data)) break;
+      if (data.mode !== 'failed') showMicMode(data.mode);
+      log('info', 'voice mode ' + data.mode);
+      if (data.mode === 'retrying') ui.toast({ text: 'Reconnecting the microphone…', timeout: 1800 });
+      if (data.mode === 'failed') {
+        stopMic('failed');
+        ui.toast({ text: 'Microphone stopped. Retry or turn off Compressed microphone in More.', kind: 'error', timeout: 7000 });
+      }
+      break;
+    case 'voiceStats':
+      if (currentMicMessage(data) && voiceMode === 'opus') {
+        voiceInfo = ' · ' + Math.round(data.data.bytes * 8 / 5000) + ' kbps · skipped ' + data.data.skipped;
+      }
+      break;
     case 'audio':
       audioOn = data.on;
       ui.setAudioOn(data.on);
@@ -1022,6 +1524,7 @@ function startAfterFirstPicture(wait) {
 function onControl(msg) {
   switch (msg.t) {
     case 'welcome':
+      resetClipboard();
       live = true;
       if (rtpVideo) checkRtpVideoArrives();
       ui.hideAuth();
@@ -1048,13 +1551,14 @@ function onControl(msg) {
       // How this browser left this machine: its display (or all), sharp text, picture size.
       const view = memory.get(profileId());
       if (!appInfo) restoreDisplay(view.display, msg);
-      if (typeof view.sharp === 'boolean') sharpWanted = view.sharp;
+      if (typeof view.sharp === 'boolean') sharpWanted = view.sharp && !lowData; // avc patch: low data wins
       if ((view.resolution === 'auto' || view.resolution === 'native') && view.resolution !== resolutionMode && !resolutionMode.startsWith('fit:')) {
         resolutionMode = view.resolution;
         ui.setResolution(resolutionMode);
       }
       ui.setAudioAvailable(msg.audio);
       input.setHostOs(msg.host_os ?? 'macos');
+      macClipboard = (msg.host_os ?? 'macos') === 'macos';
       input.setViewerTyping(msg.features?.viewer_typing_v1);
       ui.setHostOs(msg.host_os ?? 'macos');
       applyKeyboard(msg.host_os ?? 'macos');
@@ -1075,6 +1579,7 @@ function onControl(msg) {
       features = msg.features ?? {};
       inputAllowed = perms.input;
       keyBar?.connected(perms.input);
+      ui.setKeyboardMode(keyBar?.available ? keyBar.auto : null);
       ui.setPerms(perms);
       chat.setAvailable(true);
       files.setAvailable(Boolean(msg.features?.browse));
@@ -1111,14 +1616,26 @@ function onControl(msg) {
         micReady = Boolean(msg.features?.mic);
         micInstallable = Boolean(msg.features?.mic_install);
         ui.setMicAvailable((micReady || micInstallable) && canInput);
-        if (!canInput && (micStream || micStarting)) stopMic();
+        voiceSession = msg.session;
+        voiceHere = voiceAvailable(msg, !remoteKey && currentHost === homeHost);
+        if (canInput && micReady) {
+          routeVoice();
+          if (micHidden && !outOfSight()) micFollowPage();
+          else autoMic();
+        } else {
+          cancelAutoMic();
+          micHidden = false;
+          if (micStream || micStarting) stopMic();
+          ui.setVoice(false, useOpus);
+        }
       }
       terminal.reset();
       terminal.setAvailable(Boolean(msg.perms?.owner && msg.features?.terminal));
       chats.setAvailable(Boolean(msg.perms?.owner && msg.features?.chats));
       chats.reset();
       // Forwarded ports are this page's host's, over plain HTTPS on the tailnet.
-      ui.setPorts(msg.perms?.owner && !remoteKey && currentHost === homeHost ? msg.features?.forward_ports ?? [] : [], portUrl);
+      const ports = msg.perms?.owner && !remoteKey && currentHost === homeHost ? msg.features?.forward_ports ?? [] : [];
+      ui.setPorts(ports.filter(p => p !== VOICE_PORT), portUrl);
       annotator.setSession(msg.session);
       recordButton.classList.toggle('hidden', !(msg.features?.record && msg.perms?.owner));
       if (guest && resolutionMode.startsWith('fit:')) setResolution('auto');
@@ -1183,6 +1700,7 @@ function onControl(msg) {
       break;
     case 'micReady':
       micReady = true;
+      routeVoice();
       ui.toast({ text: `The microphone works on ${machineName(currentHost)} now.`, timeout: 6000, action: { label: 'Turn on', run: () => toggleMic() } });
       break;
     case 'notice':
@@ -1223,7 +1741,7 @@ function onControl(msg) {
       log('info', `sharp text: ${msg.mode}`);
       break;
     case 'textFocus':
-      keyBar?.textFocus(msg.on);
+      if (!msg.on || !compose.isOpen) keyBar?.textFocus(msg.on);
       break;
     case 'privacy':
       ui.setPrivacyOn(msg.on);
@@ -1238,8 +1756,9 @@ function onControl(msg) {
     case 'clipboard':
       log('info', 'mac clipboard changed', { length: msg.text.length, html: Boolean(msg.html), image: Boolean(msg.image) });
       lastMacClipboard = { text: msg.text, html: msg.html, image: Boolean(msg.image) };
-      for (const w of clipboardWaiters) w.resolve(lastMacClipboard);
-      clipboardWaiters = [];
+      for (const w of clipboardWaiters.splice(0)) w.resolve(lastMacClipboard);
+      if (sharedPicture?.ready && !pictureMatches(lastMacClipboard)) clearSharedPicture();
+      pendingClip?.onClip?.(lastMacClipboard);
       break;
     case 'term':
       terminal.onMessage(msg);
@@ -1417,6 +1936,14 @@ function renderHud(d) {
       `${d.fps} fps  ${d.mbps.toFixed(1)} Mbps` + (targetMbps ? ` (target ${targetMbps.toFixed(0)})` : '') + `  dropped ${d.dropped}`,
     ),
   ];
+  if (lowData || d.linkLagMs > 1000) {
+    const mode = smallPicture ? 'Low data · reduced' : lowData ? 'Low data' : 'Full quality';
+    lines.push(hudLine(mode, d.linkLagMs > 1000 ? ` · link delay +${(d.linkLagMs / 1000).toFixed(1)} s` : ''));
+  }
+  if (micState !== 'off') {
+    const label = micState === 'live' ? (voiceMode === 'opus' ? 'Opus' : 'PCM') + voiceInfo : micState;
+    lines.push(hudLine('Mic · ' + label));
+  }
   if (d.audioPackets) lines.push(hudLine(`audio ${d.audioPackets} pkt/s  lost ${d.audioLost}  ${d.audioCodec}`));
   hud.replaceChildren(...lines);
 }
@@ -1433,13 +1960,19 @@ async function loadMachines() {
 }
 
 function switchMachine(host, name = host) {
+  cancelAutoMic();
+  keyBar?.connected(false);
+  if (micStream || micStarting || micState === 'error') stopMic();
+  micHidden = false;
+  voiceSession = undefined;
   currentHost = host;
+  resetPictureSize();
   machineFailures = 0;
   live = false;
   restarting = undefined;
   deniedMsg = undefined;
   deniedToast?.dismiss();
-  lastMacClipboard = undefined;
+  resetClipboard();
   ui.hideAuth();
   storage((s) => (host === homeHost ? s.removeItem(MACHINE_KEY) : s.setItem(MACHINE_KEY, host)));
   displays = [];
@@ -1483,6 +2016,17 @@ function queueViewport(force = false) {
   clearTimeout(viewportTimer);
   viewportTimer = setTimeout(sendViewport, 300);
 }
+// avc patch (zoom keeps resolution): zooming only scales the picture on this screen. The size
+// asked of the host stays the 1x one, so a pinch never restarts the host's encoder (each new
+// size starts over with a full picture, and a phone asked for several a minute).
+{
+  const send = sendViewport;
+  sendViewport = () => {
+    const z = zoomScale;
+    zoomScale = 1;
+    try { send(); } finally { zoomScale = z; }
+  };
+}
 function sendViewport() {
   const elements = rtpVideo ? videos : canvases;
   const streams = [];
@@ -1495,11 +2039,13 @@ function sendViewport() {
     }
     // Before the first layout: this window, near enough for the first picture's size.
     const area = areas.get(elements[i])?.[0] ? areas.get(elements[i]) : firstViewport ? [innerWidth, innerHeight] : undefined;
-    if (resolutionMode !== 'auto' || !area || !area[0]) {
+    if ((resolutionMode !== 'auto' && !lowData) || !area || !area[0]) {
       streams.push(null);
       continue;
     }
-    const scale = devicePixelRatio * zoomScale * pressureScale;
+    // During sustained congestion go down to one pixel per CSS pixel.
+    const pixels = lowData ? (smallPicture ? 1 : Math.max(1, devicePixelRatio * 0.6)) : devicePixelRatio;
+    const scale = pixels * zoomScale * pressureScale;
     streams.push([Math.round(area[0] * scale), Math.round(area[1] * scale)]);
   }
   firstViewport = false;
@@ -1544,6 +2090,79 @@ function setExtended(on) {
     log('info', 'second display off');
   }
   ui.setExtend({ on: Boolean(extended) });
+}
+
+// The host ignores synthetic drops while frame acknowledgements are coming in.
+// Reduce the request directly, only under Low data. Resizing costs a keyframe,
+// so ignore a single spike and require a longer clear run before going back.
+function adaptPictureSize(lag) {
+  if (!lowData || !adaptLowData || !live || !videoOn || padOn || rtpVideo ||
+      document.hidden || !Number.isFinite(lag) || devicePixelRatio * 0.6 <= 1) {
+    slowSamples = clearSamples = 0;
+    return;
+  }
+  slowSamples = lag > 1000 ? slowSamples + 1 : 0;
+  clearSamples = lag < 700 ? clearSamples + 1 : 0;
+  if (smallPicture ? clearSamples < 20 : slowSamples < 2 && lag <= 8000) return;
+  smallPicture = !smallPicture;
+  slowSamples = clearSamples = 0;
+  ui.setLowData(lowData, lowDataAuto, adaptLowData, smallPicture);
+  queueViewport();
+  log('info', smallPicture ? 'low data reduced' : 'low data restored', { lagMs: lag });
+}
+
+function resetPictureSize() {
+  const changed = smallPicture;
+  smallPicture = false;
+  slowSamples = clearSamples = 0;
+  ui.setLowData(lowData, lowDataAuto, adaptLowData, false);
+  if (changed) queueViewport();
+}
+
+// avc patch (low data): for a slow or capped network. The host is asked for 60% of this
+// screen's device pixels (at least its CSS pixels), so on a 3x phone it encodes about a third
+// of the Mac's width instead of half: fewer bytes, slightly softer text. It also
+// applies under "This Mac" and Fit, and turns Sharp text off (that asks for full size).
+// `auto` (avc patch, low data on cellular): changed for the network, so nothing is saved.
+function setLowData(on, auto = false) {
+  lowData = on;
+  lowDataAuto = auto && on;
+  // By hand on a phone network: this page only, the saved choice is for Wi-Fi.
+  const save = !auto && !(autoLowData && netType === 'cellular');
+  if (save) storage((s) => (on ? s.setItem(LOW_DATA_KEY, '1') : s.removeItem(LOW_DATA_KEY)));
+  if (on && sharpWanted) {
+    sharpWanted = false;
+    sharpPending = false;
+    if (save) {
+      storage((s) => s.setItem(SHARP_KEY, '0'));
+      memory.set(profileId(), { sharp: false });
+    }
+    ui.setSharp({ on: false });
+    control({ t: 'sharp', on: false });
+  }
+  resetPictureSize();
+  queueViewport(true);
+  log('info', `low data ${on ? 'on' : 'off'}${auto ? (on ? ' (cellular)' : ' (off cellular)') : ''}`);
+}
+
+// avc patch (low data on cellular): follow the network when it goes onto or off a phone
+// network. A change within one (signal, 3g/4g) leaves a choice made by hand alone.
+function followNetwork() {
+  const type = knownNetType();
+  if (!type) return;
+  const was = netType;
+  netType = type;
+  if (was === type) return;
+  if (!autoLowData || (was === 'cellular') === (type === 'cellular')) {
+    resetPictureSize();
+    return;
+  }
+  const want = type === 'cellular' || storage((s) => s.getItem(LOW_DATA_KEY)) === '1';
+  if (want !== lowData) setLowData(want, true);
+  else {
+    lowDataAuto = want && type === 'cellular';
+    resetPictureSize();
+  }
 }
 
 function setResolution(mode) {
@@ -1754,18 +2373,14 @@ function formatExpiry(unixSecs) {
 function offerUpdate({ current, version }) {
   if (updateOffered || guest) return;
   updateOffered = true;
+  // avc patch (no update button): an update replaces this whole web client and drops the
+  // local patches, so updates are done on the Mac on purpose (patches/glass/README.md),
+  // never with one tap here. Say that a new version is out, without the button.
+  log('info', 'update available, not offered here', { from: current, to: version });
   ui.toast({
-    text: `Update available: Glass ${version} (you have ${current})`,
+    text: `Glass ${version} 出了（现在 ${current}）。这里不能一键更新：到 Mac 上让 Claude 按补丁清单升级。`,
     icon: 'update',
-    timeout: 0,
-    action: {
-      label: 'Update',
-      run: () => {
-        control({ t: 'update' });
-        log('info', 'update requested', { from: current, to: version });
-        ui.toast({ text: `Updating to ${version}… Glass reconnects when it's done.`, timeout: 15_000 });
-      },
-    },
+    timeout: 8000,
   });
 }
 
@@ -1887,8 +2502,16 @@ let micReady = false;
 let micInstallable = false;
 let micStarting; // the start in progress (a permission prompt, say); a second tap cancels it
 let micGraph; // what carries micStream to the worklet
-async function toggleMic() {
+function toggleMic() {
+  // A manual tap owns the rest of this page, including a pending first-tap timer.
+  cancelAutoMic();
+  micAutoDone = true;
+  micHidden = false;
   if (micStream || micStarting) return stopMic();
+  return startMic();
+}
+async function startMic() {
+  if (!inputAllowed || voiceSession == null || micStream || micStarting) return;
   if (!micReady) {
     ui.toast({
       text: `Your microphone on ${machineName(currentHost)} needs a small audio driver. Installing it asks for that computer's password, on its screen.`,
@@ -1904,6 +2527,7 @@ async function toggleMic() {
     return;
   }
   const start = (micStarting = {});
+  showMicMode('connecting');
   let stream;
   try {
     setAudioSession(Boolean(audioContext), true);
@@ -1914,6 +2538,7 @@ async function toggleMic() {
       stream.getTracks().forEach((t) => t.stop());
       return;
     }
+    start.stream = stream;
     micContext ??= new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
     await micContext.resume();
     await micContext.audioWorklet.addModule('mic-worklet.js');
@@ -1926,16 +2551,30 @@ async function toggleMic() {
     source.connect(node);
     micGraph = { source, node };
     micStream = stream;
-    micStarting = undefined;
-    worker.postMessage({ type: 'micPort', port: node.port }, [node.port]);
+    micMuted = stream.getAudioTracks().some(track => track.muted);
+    for (const track of stream.getAudioTracks()) {
+      track.addEventListener('ended', () => {
+        if (micStream !== stream) return;
+        log('warn', 'microphone track ended');
+        stopMic('failed');
+        ui.toast({ text: 'Microphone stopped. Tap the microphone to resume.', timeout: 5000 });
+      });
+      for (const event of ['mute', 'unmute']) track.addEventListener(event, () => {
+        if (micStream !== stream) return;
+        micMuted = event === 'mute';
+        refreshMic();
+        log('info', 'microphone track ' + event);
+      });
+    }
+    refreshMic();
+    worker.postMessage({ type: 'micPort', capture: ++micCapture, port: node.port }, [node.port]);
     worker.postMessage({ type: 'mic', on: true });
-    ui.setMicOn(true);
+    micStarting = undefined;
     log('info', 'microphone on', { sampleRate: micContext.sampleRate });
   } catch (e) {
     stream?.getTracks().forEach((t) => t.stop());
     if (micStarting !== start) return;
-    micStarting = undefined;
-    setAudioSession();
+    stopMic('failed');
     ui.toast({ text: `Couldn't use the microphone: ${e.message ?? e}`, kind: 'error' });
     log('error', `microphone failed: ${e.message ?? e}`);
   }
@@ -1948,22 +2587,70 @@ function setAudioSession(playing = Boolean(audioContext), recording = Boolean(mi
   navigator.audioSession.type = recording ? 'play-and-record' : playing ? 'playback' : 'auto';
 }
 
-function stopMic() {
+function stopMic(mode = '') {
   const wasOn = Boolean(micStream);
+  micStarting?.stream?.getTracks().forEach(t => t.stop());
   micStarting = undefined;
+  micMuted = false;
   micStream?.getTracks().forEach((t) => t.stop());
   micStream = undefined;
   micGraph?.source.disconnect();
   micGraph = undefined;
   setAudioSession();
+  showMicMode(mode);
   if (!wasOn) return;
   worker.postMessage({ type: 'mic', on: false });
-  ui.setMicOn(false);
   log('info', 'microphone off');
 }
 
+// Auto-start once per page. A hidden tab releases capture except in picture-in-picture.
+// Cancel both the gesture listener and the timer on manual action or a host change.
+let micAutoDone = false, micHidden = false, pendingAutoMic;
+const outOfSight = () => document.visibilityState !== 'visible' && !floating();
+function cancelAutoMic() {
+  if (!pendingAutoMic) return;
+  removeEventListener('pointerdown', pendingAutoMic.first, true);
+  removeEventListener('keydown', pendingAutoMic.first, true);
+  clearTimeout(pendingAutoMic.timer);
+  pendingAutoMic = undefined;
+}
+function autoMic() {
+  if (!micAuto || micAutoDone || !micReady || pendingAutoMic || micStarting || micStream) return;
+  const go = () => {
+    cancelAutoMic();
+    if (micAutoDone || !micAuto || !inputAllowed || !micReady || voiceSession == null) return;
+    micAutoDone = true;
+    if (outOfSight()) micHidden = true;
+    else startMic();
+  };
+  if (navigator.userActivation?.hasBeenActive ?? true) return go();
+  log('info', 'microphone waits for the first tap');
+  const first = () => {
+    removeEventListener('pointerdown', first, true);
+    removeEventListener('keydown', first, true);
+    pendingAutoMic.timer = setTimeout(go, 400);
+  };
+  pendingAutoMic = { first };
+  addEventListener('pointerdown', first, true);
+  addEventListener('keydown', first, true);
+}
+function micFollowPage() {
+  if (outOfSight() && (micStream || micStarting)) {
+    stopMic();
+    micContext?.suspend().catch(() => {});
+    micHidden = true;
+    log('info', 'microphone handed back while the page is out of sight');
+  } else if (!outOfSight() && micHidden && voiceSession != null && inputAllowed && micReady) {
+    micHidden = false;
+    startMic();
+  }
+}
+document.addEventListener('visibilitychange', micFollowPage);
+document.addEventListener('leavepictureinpicture', micFollowPage, true);
+
 function toggleStats() {
   statsVisible = !statsVisible;
+  if (statsVisible && lastStats) renderHud(lastStats);
   hud.classList.toggle('hidden', !statsVisible);
   ui.setStatsPressed(statsVisible);
   storage((s) => s.setItem(STATS_KEY, statsVisible ? '1' : '0'));
@@ -2033,6 +2720,9 @@ for (const type of ['pointerdown', 'pointermove', 'keydown', 'wheel']) {
 }
 
 function onHidden() {
+  if (readingShare || sharedPicture) resetClipboard();
+  // A delayed key must not land in a different app after the phone is put away.
+  if (pendingClip && !pendingClip.late && !floating()) resetClipboard();
   // Floating in picture in picture: still on screen, so that decides, not this.
   // Mobile pauses synchronously: the page may be frozen before a timer could run.
   if (!floating()) usedAt = mobile ? -Infinity : performance.now();
@@ -2130,6 +2820,7 @@ function setMediaSession() {
 navigator.connection?.addEventListener?.('change', () => {
   const c = navigator.connection;
   log('info', 'network changed', { type: c.type, effectiveType: c.effectiveType, downlink: c.downlink, rtt: c.rtt });
+  followNetwork(); // avc patch (low data on cellular)
   worker.postMessage({ type: 'wake' });
 });
 
@@ -2198,23 +2889,55 @@ async function onFirstWelcome() {
   if (openParam && openParam !== 'files') runOpen(openParam);
   // Shared to Glass from another app (Web Share Target), stashed by the service worker.
   if (sharedParam && 'caches' in window) {
-    const cache = await caches.open('glass-share');
-    const files = [];
-    for (const req of await cache.keys()) {
-      const r = await cache.match(req);
-      const path = new URL(req.url).pathname;
-      if (path.endsWith('/shared/text')) {
-        const text = await r.text();
-        control({ t: 'clipboard', text });
-        ui.toast({ text: `On ${machineName(currentHost)}'s clipboard: ${text.length > 60 ? `${text.slice(0, 59)}…` : text}`, timeout: 5000 });
-      } else if (path.includes('/shared/file/')) {
-        const blob = await r.blob();
-        files.push(new File([blob], decodeURIComponent(r.headers.get('x-name') ?? 'file'), { type: blob.type }));
+    const generation = shareGeneration;
+    readingShare = true;
+    try {
+      const cache = await caches.open('glass-share');
+      // Read the previous service worker's ?shared=1 format during upgrades too.
+      const prefix = sharedParam === '1' ? '/shared/' : '/shared/' + sharedParam + '/';
+      const requests = (await cache.keys()).filter(req => {
+        const path = new URL(req.url).pathname;
+        return path.endsWith(prefix + 'text') || path.includes(prefix + 'file/');
+      });
+      const files = [];
+      let text = '';
+      for (const req of requests) {
+        const r = await cache.match(req);
+        if (!r) throw new Error('share replaced');
+        if (new URL(req.url).pathname.endsWith('/text')) text = await r.text();
+        else files.push(new File([await r.blob()], decodeURIComponent(r.headers.get('x-name') ?? 'file'),
+          { type: r.headers.get('content-type') ?? '' }));
       }
+      // Delete only the entries read from this cache, never a newer incoming share.
+      await Promise.all(requests.map(req => cache.delete(req)));
+      if (generation !== shareGeneration || !live) return;
+      if (!requests.length) throw new Error('share missing');
+      if (currentHost !== shareHost) {
+        ui.toast({ text: 'Computer changed. Share again to send here.', kind: 'error' });
+        return;
+      }
+      // Android often includes a title or caption. Never let it replace the photo.
+      if (isSinglePicture(files) && macClipboard) {
+        await copySharedPicture(files[0]);
+      } else {
+        if (text && perms.clipboard) {
+          control({ t: 'clipboard', text });
+          ui.toast({ text: 'Text copied to the computer.' });
+        }
+        if (files.length && perms.files) uploadFiles(files);
+        else if (files.length || (text && !perms.clipboard)) {
+          ui.toast({ text: 'This connection does not allow sharing.', kind: 'error' });
+        }
+      }
+    } catch {
+      if (generation === shareGeneration) {
+        clearSharedPicture();
+        ui.toast({ text: 'Could not receive this share. Try sharing again.', kind: 'error' });
+      }
+    } finally {
+      readingShare = false;
+      try { sessionStorage.removeItem('glass.shared'); } catch {}
     }
-    await caches.delete('glass-share');
-    try { sessionStorage.removeItem('glass.shared'); } catch {}
-    if (files.length) uploadFiles(files);
   }
 }
 

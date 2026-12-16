@@ -1,12 +1,25 @@
 // Pointer, touch, keyboard and clipboard input → remote input events.
 
-import { Input, penFields, textEvents } from './proto.js';
+import { CURSOR_YOURS, Input, penFields, textEvents } from './proto.js';
 import { MAC_KEYCODES, NAV_KEYS, charToKey, physicalCode, KVK_SHIFT } from './keymap.js';
 import { log } from './log.js';
 import { pointsPerPx, scrollBatcher, wheelPixels } from './scroll.js';
 
 const LONG_PRESS_MS = 500;
 const TAP_SLOP_PX = 10;
+// avc patch (no two-finger scroll): on a phone, scrolling the Mac with two fingers moves the
+// whole screen in every frame, and that is what stalled the stream; two fingers only zoom.
+// ?twofingerscroll=1 turns it back on for this browser, ?twofingerscroll=0 off again.
+const TWO_FINGER_SCROLL = (() => {
+  try {
+    const asked = new URLSearchParams(location.search).get('twofingerscroll');
+    if (asked === '1') localStorage.setItem('glass.twoFingerScroll', '1');
+    else if (asked !== null) localStorage.removeItem('glass.twoFingerScroll');
+    return localStorage.getItem('glass.twoFingerScroll') === '1';
+  } catch {
+    return false;
+  }
+})();
 // Trackpad mode: a tap is shorter than this, a second tap this soon (and close) can drag.
 const TAP_MAX_MS = 250;
 const DOUBLE_TAP_MS = 300;
@@ -23,7 +36,10 @@ const MAX_ZOOM = 5;
 /** How long the view takes to ease to where an agent acts. */
 const FOLLOW_MS = 420;
 // A two-finger gesture becomes a pinch once the finger spread changes this much.
-const PINCH_THRESHOLD = 0.08;
+// avc patch (pinch needs a clear spread): was 0.08, which a two-finger swipe on a phone
+// crosses by accident; a pinch also has to change the spread more than the fingers travel.
+const PINCH_THRESHOLD = 0.15;
+const PINCH_OVER_TRAVEL = 1.5;
 const PASTE_FALLBACK_MS = 150;
 // A paste event this soon after giving up on it is for the ⌘V already sent as a keystroke.
 const LATE_PASTE_MS = 3000;
@@ -398,15 +414,17 @@ export function attachInput({
       const start = gesture.start;
       if (!gesture.mode && start && touches.size >= 2) {
         const ratio = spread() / (start.spread || 1);
-        const moved = Math.hypot(c.x - start.c.x, c.y - start.c.y) > TAP_SLOP_PX;
-        if (Math.abs(ratio - 1) > PINCH_THRESHOLD) gesture.mode = 'zoom';
-        else if (moved) gesture.mode = zoom.s > 1 ? 'zoom' : 'scroll';
+        const travel = Math.hypot(c.x - start.c.x, c.y - start.c.y);
+        const moved = travel > TAP_SLOP_PX;
+        const spreadMoved = Math.abs(spread() - (start.spread || 0)); // avc patch
+        if (Math.abs(ratio - 1) > PINCH_THRESHOLD && spreadMoved > travel * PINCH_OVER_TRAVEL) gesture.mode = 'zoom';
+        else if (moved && travel >= spreadMoved) gesture.mode = zoom.s > 1 ? 'zoom' : 'scroll';
       }
       if (gesture.mode === 'zoom' && touches.size >= 2) {
         zoomTo(start.zoom.s * (spread() / (start.spread || 1)), c, start);
       } else if (gesture.mode === 'scroll') {
         // Natural scrolling: content follows the fingers.
-        scrollBy(gesture.last.x - c.x, gesture.last.y - c.y, gesture.canvas);
+        if (TWO_FINGER_SCROLL) scrollBy(gesture.last.x - c.x, gesture.last.y - c.y, gesture.canvas); // avc patch
       }
       gesture.last = c;
       return;
@@ -452,6 +470,10 @@ export function attachInput({
   let tp; // the gesture in progress
   let lastTap; // { t, x, y }: a second tap soon after, held, drags
   let cursorFrame;
+  // avc patch: when this device last moved the pointer. Positions from the host for a while
+  // after are its own moves coming back (or older ones overtaken), not someone else's.
+  let lastSentAt = -Infinity;
+  const FOLLOW_QUIET_MS = 600;
 
   const toClient = (p) => ({ x: zoom.x + p.x * zoom.s, y: zoom.y + p.y * zoom.s });
   const fromClient = (c) => ({ x: (c.x - zoom.x) / zoom.s, y: (c.y - zoom.y) / zoom.s });
@@ -478,8 +500,10 @@ export function attachInput({
     let best;
     let bestD = Infinity;
     for (const a of areas) {
-      const x = Math.min(a.x + a.w - 1, Math.max(a.x, cursor.x));
-      const y = Math.min(a.y + a.h - 1, Math.max(a.y, cursor.y));
+      // avc patch: let the cursor reach the last row/column of the remote screen. With "- 1"
+      // a phone-sized picture stops a few Mac points short, so an auto-hidden Dock never shows.
+      const x = Math.min(a.x + a.w - 0.01, Math.max(a.x, cursor.x));
+      const y = Math.min(a.y + a.h - 0.01, Math.max(a.y, cursor.y));
       const d = Math.hypot(x - cursor.x, y - cursor.y);
       if (d < bestD) { bestD = d; best = { a, x, y }; }
     }
@@ -494,6 +518,7 @@ export function attachInput({
     if (!canvas) return undefined;
     const c = toClient(cursor);
     sendMove(c.x, c.y, canvas);
+    lastSentAt = performance.now(); // avc patch
     return canvas;
   }
 
@@ -579,13 +604,15 @@ export function attachInput({
       const two = tp.two;
       if (!two.mode) {
         const ratio = spread() / (two.spread || 1);
-        if (Math.abs(ratio - 1) > PINCH_THRESHOLD) two.mode = 'zoom';
-        else if (Math.hypot(c.x - two.c.x, c.y - two.c.y) > TAP_SLOP_PX) two.mode = 'scroll';
+        const travel = Math.hypot(c.x - two.c.x, c.y - two.c.y);
+        const spreadMoved = Math.abs(spread() - (two.spread || 0)); // avc patch
+        if (Math.abs(ratio - 1) > PINCH_THRESHOLD && spreadMoved > travel * PINCH_OVER_TRAVEL) two.mode = 'zoom';
+        else if (travel > TAP_SLOP_PX && travel >= spreadMoved) two.mode = 'scroll';
       }
       if (two.mode === 'zoom') {
         zoomTo(two.zoom.s * (spread() / (two.spread || 1)), c, two);
       } else if (two.mode === 'scroll') {
-        scrollBy(two.last.x - c.x, two.last.y - c.y, sendCursor());
+        if (TWO_FINGER_SCROLL) scrollBy(two.last.x - c.x, two.last.y - c.y, sendCursor()); // avc patch
       }
       two.last = c;
       return;
@@ -893,6 +920,24 @@ export function attachInput({
 
   return {
     setTrackpad,
+    /**
+     * avc patch: a KIND_CURSOR datagram. In trackpad mode the pointer drawn here followed only
+     * this finger; when something else moved the Mac's pointer (its own mouse, an agent), put
+     * ours where it is, so the picture shows the real one and the next drag starts from it
+     * instead of yanking it back.
+     */
+    followHost(p) {
+      if (!trackpad || tp || !p || (p.flags & CURSOR_YOURS)) return;
+      if (performance.now() - lastSentAt < FOLLOW_QUIET_MS) return;
+      const area = areasNow().find((a) => Number(a.canvas.dataset.stream) === p.stream);
+      if (!area) return;
+      const x = area.x + p.x * area.w;
+      const y = area.y + p.y * area.h;
+      if (Math.abs(x - cursor.x) < 0.5 && Math.abs(y - cursor.y) < 0.5) return;
+      cursor.x = x;
+      cursor.y = y;
+      drawCursor();
+    },
     /** A display's picture in client pixels (letterboxed), or undefined before its size is known. */
     contentRect,
     /** The displays changed size or layout: keep the trackpad cursor on a picture. */

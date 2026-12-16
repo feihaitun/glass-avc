@@ -225,7 +225,7 @@ export function onPress(button, fn) {
 }
 
 
-export function createUI({ onOpenMachines, onSelectMachine, onWakeMachine = () => {}, onSelectDisplay, onSharp, onListWindows, onSelectWindow, onShortcut, shortcuts, swapCmdOption, onSwapCmdOption, ctrlAsCmd, onCtrlAsCmd, pcKeyboard, onPcKeyboard, onKeyboard, onUploadFiles, onRequestFiles, onAudio, onMic, onFullscreen, onToggleStats, onPrivacy, onRestart, onSas, onToken, onTerminal = () => {}, onOpenDevice = () => {}, onOpenMore = () => {}, onTrackpad = () => {}, onPad = () => {}, autoKeyboard = null, viewerKeys = null, onExtend = () => {}, resolution = 'auto', onResolution, fitSizes = () => [], deviceName = () => 'device' }) {
+export function createUI({ onOpenMachines, onSelectMachine, onWakeMachine = () => {}, onSelectDisplay, onSharp, onListWindows, onSelectWindow, onShortcut, shortcuts, swapCmdOption, onSwapCmdOption, ctrlAsCmd, onCtrlAsCmd, pcKeyboard, onPcKeyboard, onKeyboard, onUploadFiles, onRequestFiles, onAudio, onMic, onVoice, onMicActivity, onMicAuto, onFullscreen, onToggleStats, onPrivacy, onRestart, onSas, onToken, onTerminal = () => {}, onOpenDevice = () => {}, onOpenMore = () => {}, onTrackpad = () => {}, onPad = () => {}, viewerKeys = null, onExtend = () => {}, resolution = 'auto', onResolution, fitSizes = () => [], deviceName = () => 'device', lowData = false, lowDataAuto = false, onLowData = () => {}, adaptLowData = true, onAdaptLowData = () => {} }) {
   const toolbar = $('toolbar');
   const keys = $('keys');
   const menus = Object.fromEntries(['machines', 'displays', 'shortcuts', 'more', 'ports', 'device'].map((name) => [
@@ -347,15 +347,29 @@ export function createUI({ onOpenMachines, onSelectMachine, onWakeMachine = () =
   // a phone, where the full one doesn't fit; a choice on a tablet or computer (off unless asked).
   const COMPACT_KEY = 'glass.toolbarCompact';
   const narrow = matchMedia('(max-width: 640px), (max-height: 500px) and (hover: none)');
+  // avc patch: a phone held upright has room for every button in two rows ("rows"); turned
+  // on its side it keeps the compact toolbar, which the picture needs the height for.
+  const upright = matchMedia('(orientation: portrait) and (max-width: 640px) and (hover: none)');
+  // avc patch: on its side the picture fills the height and leaves a band on the right: the
+  // toolbar stands there in two columns ("side"). Too short for ten rows: compact as before.
+  const sideways = matchMedia('(orientation: landscape) and (max-height: 500px) and (min-height: 300px) and (hover: none)');
   let compactPref = storageGet(COMPACT_KEY) === '1';
   function applyCompact() {
-    const mode = narrow.matches || compactPref ? 'compact' : 'full';
+    const mode = upright.matches || sideways.matches ? (compactPref ? 'compact' : upright.matches ? 'rows' : 'side') // avc patch
+      : narrow.matches || compactPref ? 'compact' : 'full';
     if (root.dataset.toolbar === mode) return;
     if (root.dataset.toolbar) closeMenus();
     root.dataset.toolbar = mode;
+    // avc patch: standing on the side, what hangs under the toolbar opens beside it instead.
+    for (const el of document.querySelectorAll('[anchor="#toolbar"]')) {
+      el.setAttribute('side', mode === 'side' ? 'left' : 'bottom');
+      el.setAttribute('align', mode === 'side' ? 'start' : 'end');
+    }
   }
   applyCompact();
   narrow.addEventListener?.('change', applyCompact);
+  upright.addEventListener?.('change', applyCompact); // avc patch
+  sideways.addEventListener?.('change', applyCompact); // avc patch
 
   const on = (id, fn) => $(id).addEventListener('click', (e) => { e.preventDefault(); fn(e); });
 
@@ -364,10 +378,10 @@ export function createUI({ onOpenMachines, onSelectMachine, onWakeMachine = () =
   menus.displays.menu.addEventListener('openchange', (e) => e.detail.value && windowsAvailable && onListWindows?.());
   menus.device.menu.addEventListener('openchange', (e) => e.detail.value && onOpenDevice());
   menus.more.menu.addEventListener('openchange', (e) => e.detail.value && onOpenMore());
-  on('btn-keyboard', onKeyboard);
+  onPress($('btn-keyboard'), onKeyboard);
   on('btn-upload', () => fileInput.click());
   on('btn-download', onRequestFiles);
-  on('btn-audio', onAudio);
+  onPress($('btn-audio'), onAudio);
   onPress($('btn-mic'), () => onMic?.());
   on('btn-fullscreen', onFullscreen);
   onPress($('btn-terminal'), () => onTerminal());
@@ -535,13 +549,15 @@ export function createUI({ onOpenMachines, onSelectMachine, onWakeMachine = () =
     renderBar();
     const add = menuItem(recording ? 'Press a shortcut…' : 'Add shortcut…', recording ? 'Esc to cancel' : '', addShortcut, { close: false });
     fillMenu(menus.shortcuts.panel, [
+      ...shortcuts.filter((sc) => sc.compose || sc.paste).map(shortcutItem),
+      menuSeparator(),
       pcItem,
       ctrlItem,
       swapItem,
       note,
       barItem,
       menuSeparator(),
-      ...shortcuts.map(shortcutItem),
+      ...shortcuts.filter((sc) => !sc.compose && !sc.paste).map(shortcutItem),
       ...custom.map(shortcutItem),
       add,
       ...(custom.length ? [removeMenu()] : []),
@@ -611,6 +627,15 @@ export function createUI({ onOpenMachines, onSelectMachine, onWakeMachine = () =
         { value: 'native', label: hostOs === 'macos' ? 'This Mac' : 'Full size', meta: native ? `${native.width}×${native.height}` : 'full resolution' },
       ], pickResolution),
     );
+    // avc patch (low data): a smaller picture for a slow or capped network.
+    items.push(
+      menuSeparator(),
+      checkItem('Low data', lowDataOn ? (lowDataByNetwork ? 'on · phone network' : 'on · smaller picture') : 'for slow networks', lowDataOn, (on) => onLowData(on), { close: true }),
+    );
+    if (lowDataOn && devicePixelRatio * 0.6 > 1) {
+      items.push(checkItem('Adapt to congestion', reduced ? 'reduced now' : 'lower detail when slow',
+        adaptive, (on) => onAdaptLowData(on), { close: true }));
+    }
     // Sharp text: full size, fewer but finer frames (and 4:2:2 colour where it can).
     if (sharpAvailable) {
       items.push(
@@ -748,6 +773,7 @@ export function createUI({ onOpenMachines, onSelectMachine, onWakeMachine = () =
     return sub;
   }
   queueMicrotask(refreshViewerKeys);
+  let voiceAvailable = false, compressedVoice = true, micPrefs;
   function renderMore() {
     const items = [checkItem('Stats', viewerKeys?.label('stats') ?? '', statsOn, () => onToggleStats?.(), { close: true, kbd: true })];
     // Ctrl+Alt+Del: any input-capable viewer of a Windows host (needs the secure-desktop service).
@@ -758,11 +784,19 @@ export function createUI({ onOpenMachines, onSelectMachine, onWakeMachine = () =
     if (padAvailable) {
       items.push(checkItem('Trackpad and keyboard only', 'Pauses the picture here, for when another screen shows it', padActive, (on) => onPad(on), { close: true }));
     }
-    if (autoKeyboard?.available() && canInput) {
-      items.push(checkItem('Keyboard for text fields', 'Opens when a field on the computer gets focus', autoKeyboard.on(), (on, el) => {
-        autoKeyboard.set(on);
-        el.checked = on;
+    if (micPrefs && canInput) {
+      items.push(menuSeparator(), menuHeading('Microphone'));
+      items.push(checkItem('Auto-enable microphone', 'On your first tap after opening Glass', micPrefs.auto, (on, el) => {
+        micPrefs.auto = el.checked = on;
+        onMicAuto(on);
       }));
+      items.push(checkItem('Show microphone activity', 'Show input level on this device', micPrefs.activity, (on, el) => {
+        micPrefs.activity = el.checked = on;
+        onMicActivity(on);
+      }));
+      if (voiceAvailable && isOwner) {
+        items.push(checkItem('Compressed microphone', 'Opus · less mobile data', compressedVoice, onVoice, { close: true }));
+      }
     }
     const thisDevice = [...deviceSettings, ...(viewerKeys ? [glassKeysMenu()] : [])];
     if (thisDevice.length) items.push(menuSeparator(), menuHeading('This device'), ...thisDevice);
@@ -797,6 +831,10 @@ export function createUI({ onOpenMachines, onSelectMachine, onWakeMachine = () =
   let sharpAvailable = false;
   let sharpOn = false;
   let sharpMode = 'off';
+  let lowDataOn = lowData; // avc patch (low data)
+  let lowDataByNetwork = lowDataAuto; // avc patch: on because of a phone network
+  let adaptive = adaptLowData;
+  let reduced = false;
   let windowsAvailable = false;
   let windowList = null;
   let windowIcons = {}; // bundle id → icon, kept across lists (the host sends each once per list)
@@ -921,6 +959,14 @@ export function createUI({ onOpenMachines, onSelectMachine, onWakeMachine = () =
       sharpMode = mode;
       if (lastDisplays) renderDisplays(...lastDisplays);
     },
+    /** avc patch (low data): this viewer asks for a smaller picture; `auto`: for a phone network. */
+    setLowData(on, auto = false, adapt = adaptive, smaller = false) {
+      lowDataOn = on;
+      lowDataByNetwork = auto;
+      adaptive = adapt;
+      reduced = smaller;
+      if (lastDisplays) renderDisplays(...lastDisplays);
+    },
     /** The host can stream single windows (an Apps section in the displays menu). */
     setWindowsAvailable(on) {
       windowsAvailable = on;
@@ -972,14 +1018,32 @@ export function createUI({ onOpenMachines, onSelectMachine, onWakeMachine = () =
     setAudioAvailable(available) {
       $('btn-audio').classList.toggle('hidden', !available);
     },
+    setKeyboardMode(on) {
+      const button = $('btn-keyboard');
+      button.title = on == null ? 'Keyboard' : 'Keyboard mode';
+      setPressed(button, Boolean(on));
+    },
     setAudioOn(on) {
+      setPressed($('btn-audio'), on);
       $('audio-waves').style.opacity = on ? '1' : '0.25';
+    },
+    setVoice(available, on, prefs) {
+      micPrefs = prefs;
+      voiceAvailable = available;
+      compressedVoice = on;
+      renderMore();
     },
     setMicAvailable(available) {
       $('btn-mic').classList.toggle('hidden', !available);
     },
-    setMicOn(on) {
-      setPressed($('btn-mic'), on);
+    setMicrophone(state, label, meter) {
+      const button = $('btn-mic');
+      button.dataset.state = state;
+      button.title = label;
+      button.setAttribute('aria-label', label);
+      button.toggleAttribute('data-meter', meter);
+      if (!meter) button.querySelector('.mic-meter').style.removeProperty('--level');
+      setPressed(button, state === 'live');
     },
     /** Trackpad mode: offered on touch screens, and whether it's on. */
     setPad({ available, on }) {
@@ -1000,7 +1064,7 @@ export function createUI({ onOpenMachines, onSelectMachine, onWakeMachine = () =
     /** The compact toolbar: `forced` on a phone (no choice to offer), else `on` as chosen. */
     compactToolbar: {
       get on() { return compactPref; },
-      get forced() { return narrow.matches; },
+      get forced() { return narrow.matches && !upright.matches && !sideways.matches; }, // avc patch: phones may choose
       set(on) {
         compactPref = on;
         storageSet(COMPACT_KEY, on ? '1' : '0');

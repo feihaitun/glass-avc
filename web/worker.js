@@ -6,6 +6,7 @@ import {
 } from './proto.js';
 import { VideoStream, probeCodecs, probeDecoders, setDecoderStep } from './video-stream.js';
 import { RtcTransport } from './rtc-transport.js';
+import { openVoice, voiceAvailable } from './voice-link.js';
 import { BenchProbe } from './bench.js';
 
 const PING_INTERVAL_MS = 500;
@@ -17,8 +18,15 @@ const RECONNECT_MAX_MS = 5000;
 const SILENCE_TIMEOUT_MS = 3000;
 // Until the first picture: reconnecting only restarts a large keyframe that's on its way.
 const FIRST_SILENCE_TIMEOUT_MS = 10000;
+// avc patch (reconnect when video stalls): see tick().
+const VIDEO_PROBE_MS = 10000; // no video this long: ask for a picture
+const VIDEO_STALL_MS = 5000; // asked for one and no video at all this long: new session
+// avc patch (back off when the link backs up): see linkLagMs.
+const LAG_SLACK_MS = 1000; // pongs this much slower than this connection's best: backed up
+const JAM_MS = 8000; // this much slower: a new session, which starts with nothing queued
+let lastVideoRxMs = 0;
+let videoAskedAt; // when a stream started waiting for a keyframe
 const NACK_TICK_MS = 20;
-const MIC_AFTER_MS = 500;
 const SOUND_WAIT_MS = 6000;
 // A transport can hang in its handshake without ever failing. Remote access takes longer:
 // rtc.js bounds its own signalling and connecting, at about 50 s in all.
@@ -64,7 +72,11 @@ let audioCodec = ''; // 'pcm' or 'opus': what the host sends
 let opusDecoder; // WebCodecs AudioDecoder for KIND_AUDIO_OPUS
 let micOn = false;
 let micSeq = 0;
+let micWelcome, micRoute, voice, retryVoice, micSending = false;
+let micAttempt = 0, voiceFailures = 0, stableVoice, pcmPending = 0;
 let micIn; // MessagePort of the main thread's mic worklet
+let micCapture; // distinguishes successive captures in the same session
+let micActivity = false, micEnergy = 0, micSamples = 0, nextLevelAt = 0;
 let transport;
 let lastRxMs = 0;
 let kill; // ends the current session's read loop even if the transport never reports closing
@@ -75,7 +87,7 @@ let datagramWriter;
 let inputWriter;
 let bench; // BenchProbe, when the page asked for it (bench/ only)
 let sawFrame = false; // this connection has drawn a picture
-let soundWaiting = false; // sound and the mic start after the first picture
+let soundWaiting = false; // playback starts after the first picture
 let connectedAt = 0;
 const controlBytes = {}; // for the log: what came on the control stream before the picture
 let nackOn = false; // this host sends lost fragments again when asked
@@ -86,6 +98,9 @@ let clockOffsetUs = 0;
 // Until the first pong, the host clock offset is unknown and latency can't be measured.
 let clockSynced = false;
 let rttMs = 0;
+let minRttMs = Infinity; // avc patch: this connection's quickest ping
+let lastPongMs = 0; // avc patch
+let backedUp = false; // avc patch: for the log
 
 const stats = { frames: 0, bytes: 0, latencySamples: 0, latencySum: 0, latencyMax: 0, dropped: 0, lossless: 0 };
 
@@ -165,6 +180,7 @@ self.onmessage = async ({ data }) => {
   } else if (data.type === 'sendClipboard') {
     sendClipboard(data.clip).catch((e) => log('error', `send clipboard failed: ${e.message ?? e}`));
   } else if (data.type === 'switchHost') {
+    clearMicSession();
     url = data.url;
     refused = undefined;
     // End the session or attempt in progress (it may still be on its way to the old host);
@@ -182,20 +198,43 @@ self.onmessage = async ({ data }) => {
     audioPort = data.port;
     // Underruns are normal when a sound ends; count them for the stats instead of logging.
     audioPort.onmessage = ({ data: m }) => { audioUnderruns = m.underruns; };
+  } else if (data.type === 'micActivity') {
+    micActivity = Boolean(data.on);
+    micEnergy = micSamples = 0;
   } else if (data.type === 'micPort') {
-    // 5 ms mono packets from the main thread's mic worklet, sent as datagrams.
+    if (micIn) stopVoice();
     stopMicPort();
-    micIn = data.port;
-    micIn.onmessage = ({ data: pcm }) => {
-      if (!micOn || !datagramWriter) return;
+    micCapture = data.capture;
+    micOn = false; // Wait for this port's explicit mic-on message.
+    const port = micIn = data.port;
+    port.onmessage = ({ data: buffer }) => {
+      if (port !== micIn || !micOn || !micSending || aborted) return;
+      if (micRoute !== 'opus' && (micRoute !== 'pcm' || !datagramWriter || pcmPending >= 2)) return;
+      const pcm = new Int16Array(buffer);
+      if (micActivity) measureMic(pcm);
+      if (micRoute === 'opus') return voice?.push(pcm);
       const captureUs = clockSynced ? performance.now() * 1000 + clockOffsetUs : 0;
       micSeq = (micSeq + 1) >>> 0;
-      datagramWriter.write(micPacket(micSeq, captureUs, 1, new Int16Array(pcm))).catch(() => {});
+      const attempt = micAttempt;
+      pcmPending++;
+      datagramWriter.write(micPacket(micSeq, captureUs, 1, pcm))
+        .catch(() => {}).finally(() => { if (attempt === micAttempt) pcmPending--; });
     };
+  } else if (data.type === 'micRoute') {
+    if (!micWelcome || data.session !== micWelcome.session || aborted) return;
+    const next = data.opus ? 'opus' : 'pcm';
+    if (next === micRoute) return;
+    stopVoice();
+    micRoute = next;
+    if (micOn) startMicrophone();
   } else if (data.type === 'mic') {
+    if (data.on && micOn) return;
     micOn = data.on;
-    if (!micOn) stopMicPort();
-    sendControl({ t: 'mic', on: micOn });
+    if (!micOn) {
+      stopMicPort();
+      stopVoice();
+      sendControl({ t: 'mic', on: false });
+    } else if (micRoute) startMicrophone();
   } else if (data.type === 'audioToggle') {
     audioOn = !audioOn;
     sendControl({ t: 'audio', on: audioOn });
@@ -274,9 +313,12 @@ async function run() {
 }
 
 function resetSession() {
+  clearMicSession();
   kill = undefined;
   try { transport?.close(); } catch {}
   transport = datagramWriter = inputWriter = controlWriter = undefined;
+  rttMs = lastPongMs = 0;
+  sawFrame = backedUp = false;
   // Their decoders too: what's still queued in one is the old session's picture.
   for (const s of streams) s?.release();
   clockSamples.length = 0;
@@ -286,6 +328,84 @@ function resetSession() {
 
 function clearStats() {
   Object.assign(stats, { frames: 0, bytes: 0, latencySamples: 0, latencySum: 0, latencyMax: 0, dropped: 0, lossless: 0 });
+}
+
+// Local display only. Average power over 80 ms at 48 kHz and map -56..-8 dBFS
+// onto the meter. The wall-clock guard also limits bursts after a worker stall.
+function measureMic(pcm) {
+  for (let i = 0; i < pcm.length; i++) micEnergy += pcm[i] * pcm[i];
+  micSamples += pcm.length;
+  if (micSamples < 3840) return;
+  const now = performance.now();
+  if (now < nextLevelAt) return;
+  nextLevelAt = now + 80;
+  const db = 10 * Math.log10(micEnergy / micSamples / (32768 * 32768));
+  const level = Math.max(0, Math.min(1, (db + 56) / 48));
+  micEnergy = micSamples = 0;
+  self.postMessage({ type: 'micLevel', level, session: micWelcome.session, capture: micCapture });
+}
+
+// Audio is private to one authenticated session. A late socket, encoder or
+// permission callback must never activate the next connection's microphone.
+function stopVoice() {
+  ++micAttempt;
+  clearTimeout(retryVoice);
+  clearTimeout(stableVoice);
+  micSending = false;
+  micEnergy = micSamples = 0;
+  pcmPending = voiceFailures = 0;
+  voice?.close();
+  voice = undefined;
+}
+
+function clearMicSession() {
+  stopVoice();
+  micRoute = micWelcome = undefined;
+}
+
+function startMicrophone() {
+  if (!micOn || !micWelcome || !micIn || !controlWriter || aborted) return;
+  const attempt = ++micAttempt;
+  const session = micWelcome.session, capture = micCapture;
+  const signal = (mode) => self.postMessage({ type: 'voiceMode', mode, session, capture });
+  const active = () => attempt === micAttempt && micOn && !aborted;
+  let interrupted = false;
+  function ready() {
+    if (!active() || interrupted || micSending) return;
+    micSending = true;
+    signal(micRoute);
+    stableVoice = setTimeout(() => { voiceFailures = 0; }, 10000);
+  }
+  function lost(reason) {
+    if (!active() || interrupted) return;
+    interrupted = true;
+    clearTimeout(stableVoice);
+    micSending = false;
+    micEnergy = micSamples = 0;
+    voice = undefined;
+    log('warn', 'voice link interrupted', { reason });
+    // Keep the same default input during a short outage. Don't put 0.8 Mbps
+    // back into the control path if a compressed link was requested.
+    // One half-open socket can occupy the bridge until its 7.5s idle timer.
+    // Retry through that window without sending PCM or restarting the desktop.
+    const delays = [450, 900, 1800, 3000, 3000];
+    const delay = delays[voiceFailures++];
+    if (delay && ['socket', 'timeout', 'send', 'setup-timeout'].includes(reason)) {
+      signal('retrying');
+      retryVoice = setTimeout(() => { if (active()) startMicrophone(); }, delay);
+    } else {
+      sendControl({ t: 'mic', on: false });
+      signal('failed');
+    }
+  }
+  if (!voiceFailures) sendControl({ t: 'mic', on: true });
+  if (micRoute === 'pcm') return ready();
+  if (rtcPort || !voiceAvailable(micWelcome, true)) return lost('codec');
+  signal('connecting');
+  voice = openVoice({ ready, lost, report: data => {
+    log('info', 'voice uplink', data);
+    if (active() && !interrupted) self.postMessage({ type: 'voiceStats', data, session, capture });
+  } });
 }
 
 function stopMicPort() {
@@ -313,6 +433,9 @@ async function connect() {
   lastRxMs = performance.now();
   sawFrame = false;
   nackOn = false;
+  minRttMs = Infinity; // avc patch
+  lastPongMs = 0;
+  backedUp = false;
   log('info', 'transport ready', {
     createWritable: typeof transport.datagrams.createWritable === 'function',
     writable: !!transport.datagrams.writable,
@@ -332,7 +455,7 @@ async function connect() {
   stillWanted();
   controlWriter = control.writable.getWriter();
   sendControl({ t: 'hello', token, link, pass, grant, device, codecs, ua: navigator.userAgent, cursor: localCursor, acks: true });
-  soundWaiting = audioOn || micOn;
+  soundWaiting = audioOn;
   connectedAt = performance.now();
   if (!visible) sendControl({ t: 'video', on: false });
   readControl(control.readable, session).catch((e) => log('warn', `control read ended: ${e.message ?? e}`));
@@ -344,34 +467,51 @@ async function connect() {
   acceptIncoming(transport).catch(() => {});
 
   const reader = transport.datagrams.readable.getReader();
-  const killed = new Promise((resolve) => { kill = resolve; });
-  for (;;) {
-    let result;
-    try {
-      result = await Promise.race([reader.read(), killed.then((reason) => ({ killed: reason }))]);
-    } catch (e) {
-      log('warn', `datagram read ended: ${e.message ?? e}`);
-      break;
+  // Race the whole session once. Racing each read leaves a handler on the pending
+  // kill promise for every datagram until disconnect, including during a long call.
+  let stopped = false;
+  const killed = new Promise((resolve) => {
+    kill = (reason) => {
+      if (stopped) return;
+      stopped = true;
+      log('warn', `session killed: ${reason}`);
+      resolve();
+    };
+  });
+  try {
+    await Promise.race([readDatagrams(), killed]);
+  } finally {
+    stopped = true;
+    kill = undefined;
+    reader.releaseLock();
+  }
+
+  async function readDatagrams() {
+    while (!stopped) {
+      let result;
+      try {
+        result = await reader.read();
+      } catch (e) {
+        if (!stopped) log('warn', `datagram read ended: ${e.message ?? e}`);
+        return;
+      }
+      // A read may already have resolved when the tab suspends or switches hosts.
+      if (stopped || result.done) return;
+      const { value } = result;
+      lastRxMs = performance.now();
+      const view = new DataView(value.buffer, value.byteOffset, value.byteLength);
+      const kind = view.getUint8(0);
+      if (kind === KIND_VIDEO) {
+        lastVideoRxMs = lastRxMs; // avc patch
+        const h = readVideoHeader(view);
+        videoStream(h.stream).onFragment(h, value);
+      }
+      else if (kind === KIND_AUDIO) onAudio(view, value);
+      else if (kind === KIND_AUDIO_OPUS) onOpus(view, value);
+      else if (kind === KIND_PONG) onPong(view);
+      else if (kind === KIND_CURSOR && value.byteLength >= 16) self.postMessage({ type: 'cursor', pos: readCursor(view) });
+      else if (kind === KIND_NACK) streams[view.getUint8(1)]?.frameGone(view.getUint32(4, true));
     }
-    if (result.killed) {
-      log('warn', `session killed: ${result.killed}`);
-      reader.releaseLock?.();
-      break;
-    }
-    const { value, done } = result;
-    if (done) break;
-    lastRxMs = performance.now();
-    const view = new DataView(value.buffer, value.byteOffset, value.byteLength);
-    const kind = view.getUint8(0);
-    if (kind === KIND_VIDEO) {
-      const h = readVideoHeader(view);
-      videoStream(h.stream).onFragment(h, value);
-    }
-    else if (kind === KIND_AUDIO) onAudio(view, value);
-    else if (kind === KIND_AUDIO_OPUS) onOpus(view, value);
-    else if (kind === KIND_PONG) onPong(view);
-    else if (kind === KIND_CURSOR && value.byteLength >= 16) self.postMessage({ type: 'cursor', pos: readCursor(view) });
-    else if (kind === KIND_NACK) streams[view.getUint8(1)]?.frameGone(view.getUint32(4, true));
   }
 }
 
@@ -382,6 +522,7 @@ async function connect() {
 function setVisible(next) {
   if (next === visible) return;
   visible = next;
+  if (visible && lastPongMs) lastPongMs = performance.now(); // avc patch: not late, just hidden
   // Hidden: decoders go. Shown again: wait for the picture from now.
   for (const s of streams) {
     if (visible) s?.reset();
@@ -455,8 +596,16 @@ async function readControl(readable, session) {
     }
     if (!sawFrame) controlBytes[msg.t] = (controlBytes[msg.t] ?? 0) + body.byteLength;
     if (msg.t === 'welcome') {
+      clearMicSession();
+      if (msg.perms?.input && (msg.features?.mic || msg.features?.mic_install)) {
+        // Keep only capability bits and the session identifier. No token.
+        micWelcome = { session: msg.session, perms: msg.perms, features: msg.features };
+      }
       nackOn = Boolean(msg.features?.nack);
       for (const s of streams) s?.expectPicture();
+    } else if (msg.t === 'micReady' && micWelcome) {
+      micWelcome.features.mic = true;
+      micRoute = 'pcm'; // First use immediately after installing the host driver.
     }
     self.postMessage({ type: 'control', msg });
   }
@@ -691,14 +840,30 @@ function onPong(view) {
   clockOffsetUs = best.offsetUs;
   clockSynced = true;
   rttMs = rtt;
+  minRttMs = Math.min(minRttMs, rtt); // avc patch
+  lastPongMs = now; // avc patch
 }
 
-/** Sound, then the mic a moment later: after the picture, which needs the link more. */
+// avc patch (back off when the link backs up): on a link slower than what's sent, the host
+// can stop hearing frame acknowledgements; it then drops this viewer's bitrate cap and goes
+// by the once-a-second reports. A report only counts as congestion with frames dropped or
+// latency climbing, and none is sent while no picture gets through, so the host kept
+// sending at its full rate into the queue (2026-12-13: 2.4-3 Mbps into ~0.3 for 83 s, and
+// pongs 100 s late). Pongs come every PING_INTERVAL_MS on the same datagrams as video, a
+// quiet screen included: how much later than this connection's best they are is the queue.
+// Backed up: every report says frames were dropped (the host cuts 30% each time). Jammed:
+// a new session, as a reload would; the queue was this connection's, and a new one starts
+// with nothing in it. The host ignores dropped frames from a viewer it hears acks from.
+function linkLagMs() {
+  if (!lastPongMs || !Number.isFinite(minRttMs)) return 0;
+  return Math.max(rttMs, performance.now() - lastPongMs) - minRttMs;
+}
+
+/** Start playback after the picture. The independent uplink starts on welcome. */
 function startSound() {
   if (!soundWaiting) return;
   soundWaiting = false;
   if (audioOn) sendControl({ t: 'audio', on: true });
-  if (micOn) setTimeout(() => sendControl({ t: 'mic', on: micOn }), MIC_AFTER_MS);
 }
 
 function tick() {
@@ -716,15 +881,48 @@ function tick() {
     kill(`no data for ${silence} ms`);
     kill = undefined;
   }
+  // avc patch (reconnect when video stalls): pings, pongs and sound keep the timer above
+  // fresh, so a video stream that stopped by itself (the host waiting on frames it never
+  // heard back about) froze the picture until a reload. A quiet screen sends nothing for a
+  // while, so first ask for a picture; asked and nothing at all comes: start a new session,
+  // as a reload would.
+  if (kill && sawFrame && visible && streams.some(Boolean)) {
+    const now = performance.now();
+    const quiet = now - Math.max(lastVideoRxMs, connectedAt);
+    const waiting = streams.some((v) => v?.waitingForKeyframe);
+    if (!waiting) videoAskedAt = undefined;
+    else if (videoAskedAt === undefined) videoAskedAt = now;
+    if (!waiting && quiet > VIDEO_PROBE_MS) {
+      for (const v of streams) v?.requestKeyframe();
+    } else if (waiting && quiet > VIDEO_STALL_MS && now - videoAskedAt > VIDEO_STALL_MS) {
+      log('warn', 'video stalled, reconnecting', { quietMs: Math.round(quiet) });
+      videoAskedAt = undefined;
+      kill('video stalled');
+      kill = undefined;
+    }
+  }
+  // avc patch (back off when the link backs up): see linkLagMs.
+  if (kill && sawFrame && visible && linkLagMs() > JAM_MS) {
+    log('warn', 'link jammed, reconnecting', { lagMs: Math.round(linkLagMs()), rtt: Math.round(rttMs) });
+    kill('link jammed');
+    kill = undefined;
+  }
   reportStats();
 }
 
 function reportStats() {
   // Feeds the host's adaptive bitrate. Hidden tabs decode nothing, so they don't report.
-  if (visible && (stats.frames || stats.dropped)) {
+  // avc patch (back off when the link backs up): a backed-up link reports, picture or not.
+  const lag = linkLagMs();
+  const backed = visible && sawFrame && lag > LAG_SLACK_MS;
+  if (backed !== backedUp) {
+    backedUp = backed;
+    log(backed ? 'warn' : 'info', backed ? 'link backed up: asking the host for less' : 'link caught up', { lagMs: Math.round(lag), rtt: Math.round(rttMs) });
+  }
+  if (visible && (stats.frames || stats.dropped || backed)) {
     sendControl({
       t: 'netStats',
-      dropped: stats.dropped,
+      dropped: backed ? Math.max(stats.dropped, 1) : stats.dropped,
       frames: stats.frames,
       latency_ms: stats.latencySamples ? stats.latencySum / stats.latencySamples : null,
       // How much of the allowance was used: the host only raises it when it's needed.
@@ -738,6 +936,8 @@ function reportStats() {
     latencyAvg: stats.latencySamples ? stats.latencySum / stats.latencySamples : 0,
     latencyMax: stats.latencyMax,
     rtt: rttMs,
+    // A session without a first picture or a pong cannot count towards recovery.
+    linkLagMs: visible && sawFrame && lastPongMs && transport ? Math.round(lag) : null,
     dropped: stats.dropped,
     audioPackets,
     audioLost,

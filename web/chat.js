@@ -17,8 +17,11 @@ export function createChat({ onSend, toast }) {
 
   const popover = document.createElement('ui-popover');
   popover.id = 'chat-popover';
+  // avc patch: a phone on its side has the toolbar standing on the right; open beside it (ui.js
+  // flips it again when the toolbar changes).
+  const beside = document.documentElement.dataset.toolbar === 'side';
   popover.innerHTML = `
-    <ui-popover-content id="chat-panel" class="panel glass" aria-label="Chat" anchor="#toolbar" side="bottom" align="end" side-offset="8" collision-padding="10" initial-focus="input" hidden>
+    <ui-popover-content id="chat-panel" class="panel glass" aria-label="Chat" anchor="#toolbar" side="${beside ? 'left' : 'bottom'}" align="${beside ? 'start' : 'end'}" side-offset="8" collision-padding="10" initial-focus="input" hidden>
       <p class="note">Messages go to the person at this computer and anyone else viewing.</p>
       <ol class="chat-log"></ol>
       <form class="chat-form">

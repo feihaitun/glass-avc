@@ -113,14 +113,63 @@ it('screen edges bring the picture in from the sides, and stay', async ({ page, 
   expect(box.y).toBeGreaterThanOrEqual(30);
 });
 
-it('the toolbar groups into dropdowns on a phone', async ({ browser, host }) => {
+// avc patch: held upright a phone has room for every button in two rows; on its side it groups them.
+it('a phone held upright shows every button in two rows', async ({ browser, host }) => {
   const page = await (await browser.newContext(phone)).newPage();
+  await page.goto(host.url());
+  await expectVideo(page);
+  await expect(page.locator('html')).toHaveAttribute('data-toolbar', 'rows');
+  for (const id of ['btn-machines', 'btn-upload', 'btn-files', 'btn-fullscreen', 'btn-more', 'btn-hide-toolbar']) {
+    await expect(page.locator(`#${id}`)).toBeVisible();
+  }
+  await expect(page.locator('#tb-files .tb-trigger')).toBeHidden();
+  // Two rows, inside the screen, clear of the picture.
+  const bar = await page.locator('#toolbar').boundingBox();
+  expect(bar.height).toBeLessThan(100);
+  expect(bar.x).toBeGreaterThanOrEqual(0);
+  expect(bar.x + bar.width).toBeLessThanOrEqual(390);
+  const row = async (id) => Math.round((await page.locator(`#${id}`).boundingBox()).y);
+  expect(await row('btn-files')).toBe(await row('btn-machines'));
+  expect(await row('btn-hide-toolbar')).toBeGreaterThan(await row('btn-machines'));
+  // … › Compact toolbar still turns it into menus.
+  await toolbarClick(page, 'btn-more');
+  await tapSheetSwitch(page, 'Compact toolbar');
+  await expect(page.locator('html')).toHaveAttribute('data-toolbar', 'compact');
+  await expect(page.locator('#tb-files .tb-trigger')).toBeVisible();
+  await expect(page.locator('#btn-fullscreen')).toBeVisible();
+});
+
+// avc patch: on its side the toolbar stands in the dark band right of the picture, two columns.
+it('a phone on its side stands the toolbar in two columns on the right', async ({ browser, host }) => {
+  const page = await (await browser.newContext({ ...phone, viewport: { width: 844, height: 390 } })).newPage();
+  await page.goto(host.url());
+  await expectVideo(page);
+  await expect(page.locator('html')).toHaveAttribute('data-toolbar', 'side');
+  for (const id of ['btn-machines', 'btn-files', 'btn-fullscreen', 'btn-more', 'btn-hide-toolbar']) {
+    await expect(page.locator(`#${id}`)).toBeVisible();
+  }
+  const bar = await page.locator('#toolbar').boundingBox();
+  expect(bar.width).toBeLessThan(90);
+  expect(bar.x + bar.width).toBeLessThanOrEqual(844);
+  expect(bar.y + bar.height).toBeLessThanOrEqual(390);
+  const at = async (id) => page.locator(`#${id}`).boundingBox();
+  expect(Math.round((await at('btn-files')).x)).toBe(Math.round((await at('btn-machines')).x));
+  expect((await at('btn-hide-toolbar')).x).toBeGreaterThan((await at('btn-machines')).x);
+  // Menus open beside it, not under it.
+  await expect(page.locator('#device-panel')).toHaveAttribute('side', 'left');
+});
+
+it('the toolbar groups into dropdowns on a phone', async ({ browser, host }) => {
+  const context = await browser.newContext({ ...phone, viewport: { width: 844, height: 390 } }); // avc patch: on its side, chosen compact
+  await context.addInitScript(() => localStorage.setItem('glass.toolbarCompact', '1'));
+  const page = await context.newPage();
   await page.goto(host.url());
   await expectVideo(page);
   // Groups show as one button each; their buttons are in its menu.
   await expect(page.locator('#btn-upload')).toBeHidden();
   const files = page.locator('#tb-files .tb-trigger');
   await expect(files).toBeVisible();
+  await expect(page.locator('#btn-fullscreen')).toBeVisible(); // avc patch: full screen stays one tap
   await files.click();
   const groupMenu = page.locator('#group-panel');
   await expect(groupMenu.getByRole('menuitem', { name: 'Send files to the computer' })).toBeVisible();

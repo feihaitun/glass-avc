@@ -18,14 +18,16 @@ const KEYBOARD_MIN_PX = 120;
 
 export function createKeyBar({ keySink, screens, sendCombo, K, storage, watch }) {
   const vv = window.visualViewport;
-  let auto = storage((s) => s.getItem(AUTO_KEY)) !== '0';
+  // Keyboard Mode is opt-in. A saved choice survives a reload or a new session.
+  let auto = storage((s) => s.getItem(AUTO_KEY)) === '1';
   let canInput = false;
   let hostTells = true; // the computer can say when a text field has the focus (not Linux)
   let opened = false; // this brought the keyboard up (so it puts it away too)
+  let dismissed = false; // ignore stale host focus until the next screen gesture
   let baseline = vv?.height ?? innerHeight; // the visible height with no keyboard
 
   const focused = () => document.activeElement === keySink;
-  const armed = () => auto && canInput && hostTells;
+  const armed = () => auto && canInput && hostTells && !document.hidden;
   const quiet = () => keySink.inputMode === 'none'; // focused for later, no keyboard
   const keyboardUp = () => focused() && !quiet() && !!vv && vv.height < baseline - KEYBOARD_MIN_PX;
 
@@ -47,23 +49,23 @@ export function createKeyBar({ keySink, screens, sendCombo, K, storage, watch })
     ['Down', '↓', [K.ArrowDown], true],
     ['Right', '→', [K.ArrowRight], true],
   ];
+  let repeatTimer;
+  const stopRepeat = () => clearTimeout(repeatTimer);
   for (const [label, text, codes, repeats] of keys) {
     const b = document.createElement('button');
     b.type = 'button';
     b.textContent = text;
     b.title = label;
     b.setAttribute('aria-label', label);
-    let timer;
-    const stop = () => clearTimeout(timer);
     b.addEventListener('pointerdown', (e) => {
       e.preventDefault(); // keep the keyboard up
-      stop();
+      stopRepeat();
       sendCombo(codes);
       if (!repeats) return;
-      const again = () => { sendCombo(codes); timer = setTimeout(again, REPEAT_EVERY_MS); };
-      timer = setTimeout(again, REPEAT_DELAY_MS);
+      const again = () => { sendCombo(codes); repeatTimer = setTimeout(again, REPEAT_EVERY_MS); };
+      repeatTimer = setTimeout(again, REPEAT_DELAY_MS);
     });
-    for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(ev, stop);
+    for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(ev, stopRepeat);
     b.addEventListener('contextmenu', (e) => e.preventDefault());
     item(b);
   }
@@ -74,10 +76,7 @@ export function createKeyBar({ keySink, screens, sendCombo, K, storage, watch })
   hide.setAttribute('aria-label', 'Hide keyboard');
   hide.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
   hide.addEventListener('pointerdown', (e) => e.preventDefault());
-  hide.addEventListener('click', () => {
-    keySink.inputMode = 'none';
-    keySink.blur();
-  });
+  hide.addEventListener('click', () => dismiss());
   item(hide);
 
   // iOS brings the keyboard up only inside a tap: when focusing from a message didn't, this
@@ -87,8 +86,12 @@ export function createKeyBar({ keySink, screens, sendCombo, K, storage, watch })
   chip.type = 'button';
   chip.className = 'glass hidden';
   chip.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg><span>Keyboard</span>';
-  let chipTimer;
-  const hideChip = () => { clearTimeout(chipTimer); chip.classList.add('hidden'); };
+  let chipTimer, fallbackTimer;
+  const hideChip = () => {
+    clearTimeout(fallbackTimer);
+    clearTimeout(chipTimer);
+    chip.classList.add('hidden');
+  };
   const showChip = () => {
     chip.classList.remove('hidden');
     clearTimeout(chipTimer);
@@ -97,13 +100,18 @@ export function createKeyBar({ keySink, screens, sendCombo, K, storage, watch })
   chip.addEventListener('pointerdown', (e) => e.preventDefault());
   const chipWrap = document.createElement('ui-button');
   chipWrap.append(chip);
-  chip.addEventListener('click', () => {
+  function openKeyboard() {
+    if (!armed()) return;
     hideChip();
     // Blur before inputmode: blurring sets it back to "none".
-    keySink.blur();
+    if (focused()) keySink.blur();
+    dismissed = false;
     keySink.inputMode = '';
     keySink.focus({ preventScroll: true });
-    opened = true;
+    opened = focused();
+  }
+  chip.addEventListener('click', () => {
+    if (!dismissed && !chip.classList.contains('hidden')) openKeyboard();
   });
   document.body.append(bar, chipWrap);
 
@@ -124,15 +132,30 @@ export function createKeyBar({ keySink, screens, sendCombo, K, storage, watch })
   vv?.addEventListener('scroll', schedule);
   addEventListener('orientationchange', () => { baseline = 0; setTimeout(() => { if (!focused()) baseline = vv?.height ?? innerHeight; schedule(); }, 400); });
   keySink.addEventListener('focus', schedule);
+  // A floating keyboard can send IME input without shrinking the viewport.
+  keySink.addEventListener('beforeinput', hideChip);
+  keySink.addEventListener('compositionstart', hideChip);
   keySink.addEventListener('blur', () => {
+    stopRepeat();
+    hideChip();
+    if (opened) dismissed = true;
     opened = false;
     // Switching back to this app focuses it again: with the keyboard off, unless asked for.
-    keySink.inputMode = armed() ? 'none' : '';
+    keySink.inputMode = 'none';
     schedule();
   });
   // A tap on the screen: be focused, keyboard off, ready for the answer about it. (Inside
   // the tap, where iOS lets a field take the focus.)
+  const resume = () => {
+    if (!armed() || !dismissed) return;
+    dismissed = false;
+    // The Mac normally sends only changes. Ask again so a tap on the same
+    // field after Hide keyboard is reported too (text_focus::Watch::set).
+    watch(true);
+  };
+  screens.addEventListener('pointerdown', resume, { capture: true, passive: true });
   const arm = () => {
+    resume();
     if (!armed() || focused()) return;
     keySink.inputMode = 'none';
     keySink.focus({ preventScroll: true });
@@ -144,43 +167,64 @@ export function createKeyBar({ keySink, screens, sendCombo, K, storage, watch })
   }, { capture: true });
   screens.addEventListener('click', () => arm(), { capture: true });
 
-  const sendWatch = () => watch(armed());
+  function dismiss() {
+    dismissed = true;
+    opened = false;
+    stopRepeat();
+    hideChip();
+    bar.classList.add('hidden');
+    keySink.inputMode = 'none';
+    if (focused()) keySink.blur();
+  }
+  keySink.inputMode = 'none';
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) dismiss();
+    if (canInput && auto && hostTells) watch(armed());
+  });
+
+  function setAuto(on) {
+    auto = on;
+    storage((s) => s.setItem(AUTO_KEY, on ? '1' : '0'));
+    if (!on) dismiss();
+    else dismissed = false;
+    if (canInput) watch(armed());
+  }
 
   return {
     /** Connected: whether this viewer can type at all. */
     connected(input) {
       canInput = input;
-      sendWatch();
+      if (!canInput) dismiss();
+      watch(armed());
     },
     /** Whether the computer can say when a text field has the focus (Linux can't). */
     setHostTells(tells) {
       hostTells = tells;
-      sendWatch();
-      if (!tells) {
-        hideChip();
-        if (focused() && quiet()) keySink.blur();
-      }
+      if (!tells) dismiss();
+      if (canInput) watch(armed());
     },
     get available() { return hostTells; },
     get auto() { return auto; },
-    setAuto(on) {
-      auto = on;
-      storage((s) => s.setItem(AUTO_KEY, on ? '1' : '0'));
-      sendWatch();
-      if (!on) {
-        hideChip();
-        if (focused() && quiet()) keySink.blur();
-      }
+    setAuto,
+    toggleMode() {
+      if (!canInput || !hostTells || document.hidden) return auto;
+      setAuto(!auto);
+      if (auto) openKeyboard(); // still inside the user's tap
+      return auto;
     },
     /** The computer says a text field has the keyboard (or no longer does). */
     textFocus(on) {
-      if (!armed()) return;
+      if (!armed() || dismissed) return;
       if (on) {
-        if (keyboardUp()) return;
+        const other = document.activeElement;
+        if (keyboardUp() || (!focused() && (other?.isContentEditable || other?.matches?.('input, textarea')))) return;
+        hideChip();
         keySink.inputMode = '';
         if (!focused()) keySink.focus({ preventScroll: true });
         opened = true;
-        setTimeout(() => { if (!keyboardUp()) showChip(); }, 600);
+        fallbackTimer = setTimeout(() => {
+          if (armed() && !dismissed && opened && !keyboardUp()) showChip();
+        }, 600);
       } else {
         hideChip();
         // Keyboard off, still focused: the next field can bring it back without a tap.

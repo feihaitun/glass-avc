@@ -1,8 +1,8 @@
 // Service worker: notifications (Web Push) while Glass is closed, their Allow / Deny
 // buttons, the home-screen badge, things shared to Glass from other apps, and a copy of
 // the client so Glass still opens when this computer can't be reached (asleep, off, or
-// off the tailnet) and can say so. The network always comes first: a reachable host
-// serves every load, so the copy is never stale while it matters.
+// off the tailnet) and can say so. The host still serves the page and config on
+// every navigation. During startup, reuse JS only after it confirms the version.
 
 const DB = 'glass';
 const STORE = 'kv';
@@ -114,15 +114,46 @@ function isShell(url) {
   return /^(|index\.html|[\w.-]+\.(js|png|svg|webmanifest)|config\.json|machines\.json|vendor\/[\w./-]+)$/.test(path);
 }
 
-async function networkFirst(request, timeoutMs) {
+// avc: a phone loads over 100 modules on startup. Ask the host for the same
+// web_version used by reloadIfUpdated, in parallel with the HTML. Restrict
+// reuse to this navigation's short startup window, never APIs or shared files.
+const startup = new Map();
+const JS_PREFIX = 'glass-js-';
+async function startupCache() {
+  const config = new URL('config.json', self.registration.scope);
+  const response = await fetch(config, { cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(3000) });
+  if (!response.ok) return;
+  const { version } = await response.json();
+  if (typeof version !== 'string' || !/^[1-9]\d{0,19}$/.test(version)) return;
+  const name = JS_PREFIX + version;
+  const cache = await caches.open(name);
+  for (const key of await caches.keys()) {
+    if (key.startsWith(JS_PREFIX) && key !== name) await caches.delete(key);
+  }
+  return cache;
+}
+
+async function networkFirst(request, timeoutMs, modules, event) {
   const cache = await caches.open(SHELL_CACHE);
   // Navigations with a query (shortcuts, shares) are the same page.
   const key = request.mode === 'navigate' ? new URL('./', self.registration.scope).href : request.url.replace(/[?#].*$/, '');
+  const current = await modules;
+  if (current) {
+    const hit = await current.match(key).catch(() => undefined);
+    if (hit) return hit;
+  }
   try {
     const response = await (timeoutMs
       ? Promise.race([fetch(request), new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutMs))])
       : fetch(request));
-    if (response.ok) cache.put(key, response.clone()).catch(() => {});
+    if (response.ok) {
+      // Keep the original offline fallback. Never promote an offline response
+      // to the current version, or retain a redirect or an HTML error as JS.
+      event.waitUntil(cache.put(key, response.clone()).catch(() => {}));
+      if (current && !response.redirected && /javascript/i.test(response.headers.get('content-type'))) {
+        event.waitUntil(current.put(key, response.clone()).catch(() => {}));
+      }
+    }
     return response;
   } catch (e) {
     const cached = await cache.match(key);
@@ -134,22 +165,34 @@ async function networkFirst(request, timeoutMs) {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method === 'GET' && isShell(url)) {
-    e.respondWith(networkFirst(e.request, e.request.mode === 'navigate' ? NAVIGATE_TIMEOUT_MS : 0));
+    const navigation = e.request.mode === 'navigate';
+    if (navigation && e.resultingClientId) {
+      const id = e.resultingClientId;
+      if (startup.size >= 8) startup.delete(startup.keys().next().value);
+      const pending = startupCache().catch(() => undefined);
+      startup.set(id, { pending, expires: Date.now() + 30000 });
+      e.waitUntil(pending);
+    }
+    const page = startup.get(e.clientId);
+    const script = page && page.expires > Date.now() && e.request.destination === 'script' && e.request.mode === 'cors' &&
+      !url.search && /\.m?js$/.test(url.pathname) && e.request.cache !== 'reload';
+    e.respondWith(networkFirst(e.request, navigation ? NAVIGATE_TIMEOUT_MS : 0, script && page.pending, e));
     return;
   }
   if (e.request.method !== 'POST' || !url.pathname.endsWith('/share')) return;
   e.respondWith((async () => {
     const form = await e.request.formData();
+    const id = crypto.randomUUID();
     // The newest share is the one to deliver: not mixed with one that never was.
     await caches.delete(SHARE_CACHE);
     const cache = await caches.open(SHARE_CACHE);
     const files = form.getAll('files').filter((f) => f instanceof File && f.size);
     let i = 0;
     for (const f of files) {
-      await cache.put(`shared/file/${i++}`, new Response(f, { headers: { 'x-name': encodeURIComponent(f.name), 'content-type': f.type || 'application/octet-stream' } }));
+      await cache.put(`shared/${id}/file/${i++}`, new Response(f, { headers: { 'x-name': encodeURIComponent(f.name), 'content-type': f.type || 'application/octet-stream' } }));
     }
     const text = [form.get('title'), form.get('text'), form.get('url')].filter(Boolean).join('\n').trim();
-    if (text) await cache.put('shared/text', new Response(text));
-    return Response.redirect(new URL('./?shared=1', self.registration.scope).href, 303);
+    if (text) await cache.put(`shared/${id}/text`, new Response(text));
+    return Response.redirect(new URL('./?shared=' + id, self.registration.scope).href, 303);
   })());
 });

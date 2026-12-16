@@ -174,6 +174,40 @@
       font: 11.5px/1.45 var(--mono); font-variant-numeric: tabular-nums; color: var(--text-dim);
       pointer-events: none; contain: layout paint;
     }
+    /* avc 22: keep Stats readable while the phone toolbar is open. */
+    [data-toolbar="rows"] #hud { top: calc(var(--top) + 92px); }
+    @media (hover: none) {
+      [data-toolbar="compact"] #hud { top: calc(var(--top) + 54px); }
+      :is([data-toolbar="rows"], [data-toolbar="compact"]) body:has(#toolbar.tucked) #hud {
+        top: calc(var(--top) + 38px);
+      }
+    }
+    :is([data-toolbar="rows"], [data-toolbar="compact"], [data-toolbar="side"]) #hud {
+      box-sizing: border-box; overflow-wrap: anywhere;
+      max-width: calc(100vw - max(10px, env(safe-area-inset-left)) - var(--tb-clear, var(--right)));
+    }
+    /* Single-photo shares stay above the keyboard and shortcut bar. */
+    #shared-picture {
+      position: fixed; z-index: 18; top: calc(var(--top) + 54px); left: 50%; transform: translateX(-50%);
+      display: flex; align-items: center; gap: 8px; box-sizing: border-box; padding: 5px 4px 5px 12px;
+      max-width: calc(100vw - 20px); width: max-content; border-radius: 16px; background: rgb(27 31 37 / .96);
+      font: 550 14px/1.2 var(--font); touch-action: manipulation;
+    }
+    [data-toolbar="rows"] #shared-picture { top: calc(var(--top) + 92px); }
+    [data-toolbar="side"] #shared-picture {
+      top: var(--top); left: max(10px, env(safe-area-inset-left)); transform: none;
+      max-width: calc(100vw - var(--tb-clear) - 20px);
+    }
+    #shared-picture svg { color: var(--accent); flex: none; width: 19px; height: 19px; }
+    #shared-picture button {
+      border: 0; border-radius: 11px; font: 650 15px var(--font); cursor: pointer;
+      color: var(--accent-ink); background: var(--accent); padding: 0 16px; height: 40px;
+    }
+    #shared-picture #shared-paste:disabled { opacity: .45; cursor: default; }
+    #shared-picture #shared-dismiss { background: transparent; color: var(--text-dim); padding: 0; width: 36px; font: 22px var(--font); }
+    #shared-picture button:active { filter: brightness(.8); }
+    body:has(#shared-picture:not(.hidden)) #hud { margin-top: 58px; }
+
     #hud b { color: var(--text); font-weight: 600; }
     #hud .good { color: var(--good); }
     #hud .warn { color: var(--warn); }
@@ -225,7 +259,7 @@
     .tb-items { display: flex; align-items: center; gap: 2px; }
     .tb-trigger { display: none !important; }
     .tb-group[data-n="0"] { display: none; }
-    .tb-group + .tb-group::before {
+    .tb-group + .tb-group::before, .tb-break + .tb-group::before {
       content: ""; flex: none; align-self: center; width: 1px; height: 20px; margin: 0 5px;
       background: var(--border);
     }
@@ -238,6 +272,47 @@
     [data-toolbar="compact"] .tb-group:not([data-n="1"]) .tb-items { display: none; }
     [data-toolbar="compact"] .tb-group:has(.tb-items [data-pressed]) .tb-trigger { color: var(--accent); }
     #group-panel { min-width: 200px; }
+    /* avc patch: a phone held upright has room between the top and the picture for the whole
+       toolbar, so it shows every button in two rows across the top instead of a menu per group
+       (ui.js sets data-toolbar="rows"; … › Compact toolbar goes back to menus). Buttons are sized
+       so the first four groups fill the first row; .tb-break starts the second. */
+    .tb-break { display: none; }
+    [data-toolbar="compact"] .tb-break + .tb-group::before { margin: 0 2px; }
+    [data-toolbar="rows"] #toolbar {
+      left: var(--right); max-width: none; row-gap: 2px;
+      --tb-w: min(40px, calc((100vw - 2 * var(--right) - 28px) / 10));
+    }
+    [data-toolbar="rows"] .tb-break { display: block; flex-basis: 100%; height: 0; }
+    [data-toolbar="rows"] .tb-break + .tb-group::before { display: none; }
+    [data-toolbar="rows"] .tb-group + .tb-group::before { margin: 0 2px; }
+    [data-toolbar="rows"] .tb-items { gap: 0; }
+    [data-toolbar="rows"] #toolbar button { width: var(--tb-w); }
+    /* What sat just below the one-row toolbar moves below the second row. */
+    [data-toolbar="rows"] #zoom-pill, [data-toolbar="rows"] #chats { top: calc(var(--top) + 92px); }
+    /* avc patch: a phone on its side: the picture takes the whole height and leaves a dark band
+       on each side, so the toolbar stands in the right one as two columns of every button
+       (data-toolbar="side"). The first column is the first four groups, as the first row is
+       upright. Menus that hang under the toolbar open to its left (ui.js), and the panels that
+       sat under it keep clear of it. */
+    [data-toolbar="side"] {
+      --tb-w: 32px;
+      --tb-h: max(26px, min(40px, calc((100dvh - var(--top) - max(10px, env(safe-area-inset-bottom)) - 8px) / 10)));
+      --tb-side: calc(2 * var(--tb-w) + 10px);
+      --tb-clear: calc(var(--right) + var(--tb-side) + 8px);
+    }
+    [data-toolbar="side"] #toolbar {
+      display: grid; grid-auto-flow: column; grid-template-rows: repeat(10, var(--tb-h)); grid-auto-columns: var(--tb-w);
+      gap: 0 2px; padding: 3px; max-width: none;
+    }
+    [data-toolbar="side"] #toolbar .tb-group:not([data-n="0"]), [data-toolbar="side"] #toolbar .tb-items { display: contents; }
+    [data-toolbar="side"] #toolbar .tb-group::before { display: none; }
+    [data-toolbar="side"] #toolbar button { width: var(--tb-w); height: var(--tb-h); }
+    [data-toolbar="side"] #toolbar.tucked { transform: translateX(calc(100% + var(--right) + 8px)); }
+    [data-toolbar="side"] #zoom-pill { top: var(--top); }
+    [data-toolbar="side"] #chats { top: var(--top); right: var(--tb-clear); }
+    [data-toolbar="side"] #files { inset: var(--top) var(--tb-clear) auto auto; width: min(620px, calc(100vw - var(--tb-clear) - 10px)); }
+    [data-toolbar="side"] #terminal { right: var(--tb-clear); }
+    [data-toolbar="side"] #key-bar { max-width: calc(100vw - 2 * var(--tb-clear)); }
     #draw-palette ui-toggle-group { display: flex; align-items: center; gap: 6px; }
     #group-panel :is([data-slot="menu-item"], [data-slot="menu-checkbox-item"]) { justify-content: flex-start; gap: 12px; min-height: 44px; padding: 0 12px; box-sizing: border-box; font-size: 15px; }
     #group-panel svg { flex: none; width: 20px; height: 20px; }
@@ -246,9 +321,50 @@
       border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text); cursor: pointer;
       transition: background-color 140ms ease, color 140ms ease;
     }
-    #toolbar button:hover { background: var(--surface-hover); }
+    @media (hover: hover) { #toolbar button:hover { background: var(--surface-hover); } }
     #toolbar button:active, #toolbar button[data-open] { background: var(--surface-active); }
     #toolbar button[data-pressed] { color: var(--accent); }
+    /* avc 23: the same pressed treatment in both phone toolbar layouts. */
+    #toolbar button[data-pressed]:not(#btn-record) { position: relative; }
+    #toolbar button[data-pressed]:not(#btn-record)::before {
+      content: ''; position: absolute; inset: 2px 1.5px; pointer-events: none;
+      border-radius: 8px; background-color: rgb(92 178 255 / 0.14);
+    }
+    #toolbar button[data-pressed]:active { background-color: rgb(92 178 255 / 0.1); }
+    #toolbar #btn-mic { position: relative; }
+    #toolbar #btn-mic:is([data-state="connecting"], [data-state="retrying"], [data-state="muted"]) {
+      color: var(--warn); background-color: rgb(242 193 78 / 0.12);
+    }
+    #toolbar #btn-mic[data-state="error"] { color: var(--bad); background-color: rgb(255 122 122 / 0.12); }
+    #btn-mic:is([data-state="connecting"], [data-state="retrying"], [data-state="muted"], [data-state="error"])::after {
+      content: ''; position: absolute; right: 3px; top: 4px;
+      width: 5px; height: 5px; border-radius: 50%; background: currentColor;
+    }
+    #btn-mic[data-state="error"]::after {
+      content: '!'; background: none; font: bold 11px/1 var(--font);
+    }
+    #btn-mic[data-state="muted"]::after {
+      width: 2px; height: 7px; border-radius: 0; box-shadow: -3px 0 currentColor;
+    }
+    #btn-mic .mic-meter { display: none; }
+    #btn-mic[data-meter] svg { transform: translateX(-4px); }
+    #btn-mic[data-meter] .mic-meter {
+      display: flex; position: absolute; align-items: center; gap: 1px;
+      left: calc(50% + 5px); top: 50%; transform: translateY(-50%); pointer-events: none;
+    }
+    .mic-meter i {
+      width: 2px; height: 10px; border-radius: 1px; background: currentColor;
+      transform: scaleY(calc(0.2 + var(--level, 0) * 0.8));
+    }
+    .mic-meter i:nth-child(2) { height: 16px; }
+    .mic-meter i:last-child { height: 7px; }
+    @media (prefers-reduced-motion: no-preference) {
+      .mic-meter i { transition: transform 80ms linear; }
+      #btn-mic:is([data-state="connecting"], [data-state="retrying"]) svg {
+        animation: mic-wait 900ms ease-in-out infinite alternate;
+      }
+      @keyframes mic-wait { to { opacity: 0.45; } }
+    }
     #toolbar button:focus-visible, #toolbar-show:focus-visible, #thumbs button:focus-visible, #thumbs-show:focus-visible, .panel button:focus-visible, .panel [data-slot]:focus-visible, .toast button:focus-visible, #zoom-pill button:focus-visible {
       outline: 2px solid var(--accent); outline-offset: -2px;
     }
@@ -833,6 +949,28 @@
       background: transparent; color: var(--text); font: 600 14px var(--font); cursor: pointer;
     }
     #shortcut-bar button:active { background: var(--surface-active); }
+    /* avc patch (write, then send): a box to write in first, at the top, clear of a docked or a floating keyboard. */
+    #compose {
+      position: fixed; z-index: 31; top: calc(var(--top) + 56px); left: 50%; transform: translateX(-50%);
+      width: min(560px, calc(100vw - 16px)); box-sizing: border-box; display: grid; grid-template-rows: minmax(0, 1fr) auto; grid-template-columns: minmax(0, 1fr); gap: 8px;
+      padding: 10px; border-radius: var(--radius); -webkit-user-select: text; user-select: text;
+    }
+    [data-toolbar="rows"] #compose { top: calc(var(--top) + 92px); }
+    [data-toolbar="side"] #compose { top: var(--top); left: 8px; transform: none; width: min(560px, calc(100vw - var(--tb-clear) - 16px)); }
+    #compose textarea {
+      min-height: 48px; height: 30vh; resize: none; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px;
+      background: rgb(0 0 0 / 0.25); color: var(--text); font: 16px/1.45 var(--font);
+    }
+    #compose textarea:focus { outline: none; border-color: rgb(92 178 255 / 0.6); }
+    #compose .actions { display: flex; align-items: center; gap: 6px; }
+    #compose .note { flex: 1; min-width: 0; font-size: 12px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #compose .actions button {
+      flex: none; height: 36px; padding: 0 14px; border: 0; border-radius: 99px; background: transparent; color: var(--text);
+      font: 600 14px var(--font); cursor: pointer;
+    }
+    #compose .actions button:active { background: var(--surface-active); }
+    #compose .actions .primary { background: var(--accent); color: var(--accent-ink); }
+    #compose .actions button:disabled { opacity: 0.45; cursor: default; }
     /* Keys phone keyboards lack, on top of the keyboard (keybar.js). */
     #key-bar {
       position: fixed; left: 50%; bottom: 0; transform: translateX(-50%); margin-bottom: 6px; z-index: 30;
@@ -862,6 +1000,12 @@
   <svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="logo-claude" viewBox="0 0 24 24"><path fill="#D97757" d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/></symbol></svg>
   <div id="screens"></div>
   <textarea id="keys" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Keyboard input"></textarea>
+  <section id="shared-picture" class="glass hidden" aria-label="Shared picture">
+    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="2" y="3" width="20" height="18" rx="4"/><circle cx="8.5" cy="9" r="2"/><path d="m3 18 5-4 3 2 6-6 5 5"/></svg>
+    <span id="shared-label" role="status"></span>
+    <button id="shared-paste" type="button" disabled>Paste</button>
+    <button id="shared-dismiss" type="button" aria-label="Dismiss shared picture">×</button>
+  </section>
   <div id="hud" class="glass hidden" aria-hidden="true"></div>
   <div id="status" data-state="connecting" role="status" aria-live="polite">
     <div class="card glass">
@@ -896,9 +1040,9 @@
     <div class="tb-group" id="tb-input" role="group" aria-label="Input">
       <ui-menu-trigger for="group-menu" payload="tb-input"><button class="tb-trigger" type="button" title="Input"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg></button></ui-menu-trigger>
       <div class="tb-items">
-        <ui-button><button id="btn-keyboard" type="button" title="Keyboard">
+        <ui-toggle><button id="btn-keyboard" type="button" title="Keyboard">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
-        </button></ui-button>
+        </button></ui-toggle>
         <ui-toggle><button id="btn-trackpad" type="button" title="Trackpad mode" class="hidden">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 15h18M12 15v5"/></svg>
         </button></ui-toggle>
@@ -910,11 +1054,12 @@
     <div class="tb-group" id="tb-sound" role="group" aria-label="Sound">
       <ui-menu-trigger for="group-menu" payload="tb-sound"><button class="tb-trigger" type="button" title="Sound"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg></button></ui-menu-trigger>
       <div class="tb-items">
-        <ui-button><button id="btn-audio" type="button" title="Audio" class="hidden">
+        <ui-toggle><button id="btn-audio" type="button" title="Audio" class="hidden">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path id="audio-waves" d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>
-        </button></ui-button>
-        <ui-toggle><button id="btn-mic" type="button" title="Microphone" class="hidden">
+        </button></ui-toggle>
+        <ui-toggle><button id="btn-mic" data-state="off" type="button" title="Microphone" class="hidden">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+          <span class="mic-meter" aria-hidden="true"><i></i><i></i><i></i></span>
         </button></ui-toggle>
       </div>
     </div>
@@ -932,6 +1077,7 @@
         </button></ui-dialog-trigger>
       </div>
     </div>
+    <div class="tb-break" aria-hidden="true"></div><!-- avc patch: second row starts here (rows toolbar) -->
     <div class="tb-group" id="tb-together" role="group" aria-label="Together">
       <ui-menu-trigger for="group-menu" payload="tb-together"><button class="tb-trigger" type="button" title="Together"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.4-4.6A8 8 0 1 1 21 12z"/></svg></button></ui-menu-trigger>
       <div class="tb-items">
@@ -965,12 +1111,17 @@
         <ui-menu-trigger for="device-menu"><button id="btn-device" type="button" title="Notifications">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
         </button></ui-menu-trigger>
-        <ui-button><button id="btn-fullscreen" type="button" title="Fullscreen (Ctrl+Shift+F)">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
-        </button></ui-button>
         <ui-menu-trigger for="more-menu"><button id="btn-more" type="button" title="More">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></svg>
         </button></ui-menu-trigger>
+      </div>
+    </div>
+    <!-- avc patch: full screen in a group of its own, so it is one tap on a phone too -->
+    <div class="tb-group" id="tb-full" role="group" aria-label="Full screen">
+      <div class="tb-items">
+        <ui-button><button id="btn-fullscreen" type="button" title="Fullscreen (Ctrl+Shift+F)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+        </button></ui-button>
       </div>
     </div>
     <div class="tb-group" id="tb-hide">
@@ -1016,6 +1167,16 @@
       <textarea rows="1" aria-label="Message to Claude" placeholder="What should Claude do?" enterkeyhint="send"></textarea>
       <button type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
     </form>
+  </section>
+  <!-- avc patch (write, then send): see compose in main.js. -->
+  <section id="compose" class="glass hidden" aria-label="Write, then send">
+    <textarea id="compose-text" aria-label="Text for the Mac" placeholder="Type or dictate here. Nothing reaches the Mac until you send it." autocomplete="off" enterkeyhint="enter"></textarea>
+    <div class="actions">
+      <button id="compose-hide" type="button">Hide</button>
+      <span id="compose-note" class="note"></span>
+      <button id="compose-send" type="button" title="Paste it on the Mac">Send</button>
+      <button id="compose-send-return" type="button" class="primary" title="Paste it on the Mac, then press Return">Send ⏎</button>
+    </div>
   </section>
   <div id="agent-dock">
   <div id="agent-bar" class="glass hidden" role="status" aria-live="polite">
